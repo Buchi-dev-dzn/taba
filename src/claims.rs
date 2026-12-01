@@ -254,7 +254,13 @@ mod tests {
     use std::path::PathBuf;
 
     /// A throwaway state directory whose lifetime is limited to one test.
-    struct Tmp(Store, PathBuf);
+    /// Ambient `TABA_TTL` and `TABA_LOCK_TIMEOUT` are hidden from this test's
+    /// thread without touching the shared process environment.
+    struct Tmp(
+        Store,
+        PathBuf,
+        #[allow(dead_code)] crate::util::IsolatedSettings,
+    );
 
     impl Drop for Tmp {
         fn drop(&mut self) {
@@ -263,10 +269,11 @@ mod tests {
     }
 
     fn store(test: &str) -> Tmp {
+        let isolated = crate::util::isolate_settings();
         let dir =
             std::env::temp_dir().join(format!("taba-claims-unit-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Tmp(Store::at(dir.clone()), dir)
+        Tmp(Store::at(dir.clone()), dir, isolated)
     }
 
     fn caller(scope: &str) -> Caller {
@@ -304,7 +311,11 @@ mod tests {
                 service_expires_at: None,
                 moves: Vec::new(),
                 stop_requested_at: None,
+                env_keys: Vec::new(),
+                env_hash: None,
                 discovered_ports: Vec::new(),
+                input: None,
+                dev_kind: None,
             })
             .unwrap();
     }

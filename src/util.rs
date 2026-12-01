@@ -3,6 +3,39 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A taba setting from the process environment (`TABA_TTL`,
+/// `TABA_LOCK_TIMEOUT`). Unit tests can hide ambient values on their own
+/// thread with [`isolate_settings`] instead of mutating the shared process
+/// environment; the binary always reads the environment.
+pub fn setting(key: &str) -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if SETTINGS_ISOLATED.with(std::cell::Cell::get) {
+        return None;
+    }
+    std::env::var_os(key)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SETTINGS_ISOLATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until dropped, [`setting`] on this thread ignores the ambient environment.
+#[cfg(test)]
+pub struct IsolatedSettings(bool);
+
+#[cfg(test)]
+pub fn isolate_settings() -> IsolatedSettings {
+    IsolatedSettings(SETTINGS_ISOLATED.with(|c| c.replace(true)))
+}
+
+#[cfg(test)]
+impl Drop for IsolatedSettings {
+    fn drop(&mut self) {
+        SETTINGS_ISOLATED.with(|c| c.set(self.0));
+    }
+}
+
 /// The user's home directory: `$HOME`, else (Windows) `%USERPROFILE%`.
 pub fn home_dir() -> Option<PathBuf> {
     let var = |k| std::env::var_os(k).filter(|h| !h.is_empty());

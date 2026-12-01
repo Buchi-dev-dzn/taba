@@ -300,7 +300,7 @@ pub fn lock_busy(e: &io::Error) -> Option<&LockBusy> {
 
 /// `$TABA_LOCK_TIMEOUT` in seconds (0 = try once), or the default.
 fn lock_timeout() -> io::Result<Duration> {
-    let Some(v) = std::env::var_os("TABA_LOCK_TIMEOUT").filter(|v| !v.is_empty()) else {
+    let Some(v) = crate::util::setting("TABA_LOCK_TIMEOUT").filter(|v| !v.is_empty()) else {
         return Ok(LOCK_TIMEOUT);
     };
     v.to_str()
