@@ -153,6 +153,7 @@ pub fn skipped_warnings() -> Vec<Warning> {
         .map(|message| Warning {
             code: "W_STATE_SKIPPED",
             message,
+            details: None,
         })
         .collect()
 }
@@ -161,7 +162,8 @@ pub fn exit_code(code: &str) -> u8 {
     match code {
         "E_USAGE" | "E_NO_SCOPE" | "E_INVALID_IDENT" | "E_FORCE_NEEDS_REASON" => 2,
         "E_NOT_OWNER" | "E_SCOPE_HELD" | "E_LEASE_LIVE" | "E_LOCKED" | "E_BUSY" | "E_BORROWED"
-        | "E_NO_CLAIMANT" | "E_CONFLICT" | "E_STILL_RUNNING" => 3,
+        | "E_NO_CLAIMANT" | "E_CONFLICT" | "E_STILL_RUNNING" | "E_NO_INPUT" | "E_NOT_RUNNING"
+        | "E_NO_RELOAD" => 3,
         "E_PORT_IN_USE" | "E_PORT_CLAIMED" | "E_NO_FREE_PORT" | "E_START_FAILED"
         | "E_NOT_READY" => 4,
         "E_NOT_FOUND" | "E_DANGLING" | "E_NO_PROJECT" => 5,
@@ -174,11 +176,16 @@ pub fn exit_code(code: &str) -> u8 {
 pub struct Warning {
     pub code: &'static str,
     pub message: String,
+    pub details: Option<Value>,
 }
 
 impl Warning {
     pub fn to_json(&self) -> Value {
-        json!({ "code": self.code, "message": self.message })
+        let mut warning = json!({ "code": self.code, "message": self.message });
+        if let Some(details) = &self.details {
+            warning["details"] = details.clone();
+        }
+        warning
     }
 }
 
@@ -273,4 +280,22 @@ pub fn print_json(v: &Value) {
         "{}",
         serde_json::to_string_pretty(v).expect("JSON values always serialize")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_without_details_keeps_its_json_shape() {
+        let warning = Warning {
+            code: "W_NOTICE",
+            message: "a notice".into(),
+            details: None,
+        };
+        assert_eq!(
+            warning.to_json(),
+            json!({"code":"W_NOTICE","message":"a notice"})
+        );
+    }
 }
