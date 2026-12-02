@@ -239,7 +239,10 @@ impl Config {
         if let Some(t) = flag {
             return Ok((t, TtlSource::Flag));
         }
-        if let Some(v) = std::env::var("TABA_TTL").ok().filter(|v| !v.is_empty()) {
+        if let Some(v) = crate::util::setting("TABA_TTL")
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty())
+        {
             let t = parse_ttl(&v).map_err(|m| {
                 TabaError::new("E_CONFIG", format!("TABA_TTL: {m}"))
                     .details(json!({ "source": "env", "key": "TABA_TTL", "value": v }))
