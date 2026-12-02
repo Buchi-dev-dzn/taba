@@ -415,14 +415,14 @@ stop, remove, filter and follow logs from the keyboard. It re-reads the same
 state as `taba ps` once a second. It runs in macOS Terminal and iTerm2,
 Windows Terminal and PowerShell, and Linux terminals.
 
-![taba ui: scopes login-fix, billing and docs as a tree, with the cursor on login-fix/api](docs/images/ui.svg)
+![taba ui: the billing/worker row is selected and marked as an exited record](docs/images/ui.svg)
 
 | Key | What it does |
 | --- | --- |
 | `↑` `↓` (or `k` `j`) | Move over scopes and services. |
 | `←` `→`, `Space` | Fold or unfold a scope. Folding only changes the view; nothing is stopped. |
-| `x` | On a running service: stop it. On a scope line: stop every service of that scope. On an exited service: remove it, like `taba rm`. It asks first: `y` confirms, any other key cancels. |
-| `l` | Follow the selected service's log, like `taba logs -f`. `↑` `↓` `PgUp` `PgDn` scroll, `End` follows again, `Esc` goes back. |
+| `x` | On a live service: stop it. On a scope line: stop the scope's services when there is something to stop. On an exited record: remove the record and its saved log, if present. `y` confirms; any other key cancels. |
+| `l` | View the selected service's log, including after it exits. The pane tells you if the log is empty or unavailable. `↑` `↓` `PgUp` `PgDn` scroll, `End` follows again, `Esc` goes back. |
 | `i` | On an [interactive](#interactive-dev-servers-flutter-vite) service, in the list or its log: type into it. The UI steps aside for the log view in input mode; `Ctrl+]` comes back. |
 | `/` | Filter by scope or service name. `Enter` keeps the filter, `Esc` clears it. |
 | `Esc` | Clear the filter and any messages. |
@@ -431,6 +431,9 @@ Windows Terminal and PowerShell, and Linux terminals.
 - **Your scope comes first.** It is resolved like any taba command
   (`$TABA_SCOPE`, else the git worktree you start `taba ui` in) and starts
   unfolded; other scopes start folded.
+- **Exited records stay in place.** An open circle (`○`) and `exited · record`
+  mark them, even with color disabled. The footer shows what `x` will do for
+  the current selection.
 - **Same rules as the CLI.** `x` runs the same code as `taba stop SCOPE/NAME`
   and `taba rm SCOPE/NAME`, as you, so leases, borrows and the audit log
   behave the same. Another scope's service, a borrowed or locked service, or

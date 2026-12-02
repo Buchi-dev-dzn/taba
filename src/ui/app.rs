@@ -94,7 +94,7 @@ impl Action {
         match self {
             Action::Stop { scope, name } => format!("Stop {scope}/{name}?"),
             Action::Remove { scope, name } => {
-                format!("Remove {scope}/{name} (its record and log)?")
+                format!("Remove record {scope}/{name}?")
             }
             Action::StopScope { scope, targets } => {
                 format!("Stop all {} service(s) of {scope}?", targets.len())
@@ -156,6 +156,8 @@ pub struct Notice {
 pub struct LogView {
     pub service: String,
     pub lines: Vec<String>,
+    /// Why the latest attempt to read the log failed, if any.
+    pub read_error: Option<std::io::ErrorKind>,
     /// An unterminated last line, completed by the next read.
     partial: String,
     /// Lines scrolled up from the end; 0 follows the end.
@@ -483,18 +485,17 @@ impl App {
         match &self.cursor {
             None => Err("nothing selected".into()),
             Some(Item::Scope(scope)) => {
-                let targets: Vec<(String, String)> = self
-                    .rows
-                    .iter()
-                    .filter(|r| &r.scope == scope)
-                    .map(|r| (r.scope.clone(), r.name.clone()))
-                    .collect();
-                if self.rows.iter().all(|r| &r.scope != scope || r.is_exited()) {
+                if !self.scope_can_stop(scope) {
                     return Err(format!("nothing is running in {scope}"));
                 }
                 Ok(Action::StopScope {
                     scope: scope.clone(),
-                    targets,
+                    targets: self
+                        .rows
+                        .iter()
+                        .filter(|r| &r.scope == scope)
+                        .map(|r| (r.scope.clone(), r.name.clone()))
+                        .collect(),
                 })
             }
             Some(Item::Service(scope, name)) => {
@@ -508,12 +509,27 @@ impl App {
         }
     }
 
-    /// What `x` would do for the selection: `stop`, `remove` or `stop all`.
-    pub fn x_label(&self) -> &'static str {
-        match self.plan_x() {
-            Ok(Action::Remove { .. }) => "remove",
-            Ok(Action::StopScope { .. }) => "stop all",
-            _ => "stop",
+    fn scope_can_stop(&self, scope: &str) -> bool {
+        self.rows.iter().any(|r| r.scope == scope && !r.is_exited())
+    }
+
+    /// Selection-specific keys. Availability is about the selection, not whether
+    /// the caller is authorized; action execution still enforces the CLI rules.
+    pub fn action_hints(&self) -> Option<&'static str> {
+        match &self.cursor {
+            Some(Item::Scope(scope)) if self.busy.is_none() && self.scope_can_stop(scope) => {
+                Some("x Stop scope")
+            }
+            Some(Item::Service(..)) => self.selected_row().map(|r| {
+                if self.busy.is_some() {
+                    "l View logs"
+                } else if r.is_exited() {
+                    "x Remove record · l View logs"
+                } else {
+                    "x Stop · l View logs"
+                }
+            }),
+            _ => None,
         }
     }
 
@@ -950,7 +966,7 @@ pub(crate) mod tests {
     fn x_plans_stop_remove_or_stop_all_after_confirmation() {
         let mut app = sample();
         // Scope line: stop every service of the scope.
-        assert_eq!(app.x_label(), "stop all");
+        assert_eq!(app.action_hints(), Some("x Stop scope"));
         app.handle_key(key(KeyCode::Char('x')));
         let Mode::Confirm(action) = app.mode.clone() else {
             panic!("no confirmation")
@@ -970,7 +986,7 @@ pub(crate) mod tests {
         assert_eq!(app.mode, Mode::Normal);
         // Running service: stop.
         app.handle_key(key(KeyCode::Down));
-        assert_eq!(app.x_label(), "stop");
+        assert_eq!(app.action_hints(), Some("x Stop · l View logs"));
         app.handle_key(key(KeyCode::Char('x')));
         let stop = Action::Stop {
             scope: "login-fix".into(),
@@ -990,7 +1006,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Down)); // billing/web (exited)
-        assert_eq!(app.x_label(), "remove");
+        assert_eq!(app.action_hints(), Some("x Remove record · l View logs"));
         app.handle_key(key(KeyCode::Char('x')));
         let rm = Action::Remove {
             scope: "billing".into(),
@@ -1000,9 +1016,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn x_on_a_mixed_scope_still_targets_every_row() {
+        let mut app = App::new(Some("mine".into()));
+        app.set_rows(
+            vec![row("mine", "live", "running"), row("mine", "old", "exited")],
+            0,
+        );
+        assert_eq!(app.action_hints(), Some("x Stop scope"));
+        app.handle_key(key(KeyCode::Char('x')));
+        let Mode::Confirm(action @ Action::StopScope { targets, .. }) = &app.mode else {
+            panic!("expected scope confirmation");
+        };
+        assert_eq!(
+            targets,
+            &[
+                ("mine".into(), "live".into()),
+                ("mine".into(), "old".into())
+            ]
+        );
+        assert_eq!(action.question(), "Stop all 2 service(s) of mine?");
+    }
+
+    #[test]
     fn x_on_a_scope_with_nothing_running_does_nothing() {
         let mut app = App::new(None);
         app.set_rows(vec![row("old", "w", "exited")], 0);
+        assert_eq!(app.action_hints(), None);
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(

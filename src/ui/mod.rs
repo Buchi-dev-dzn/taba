@@ -22,7 +22,7 @@ use crate::state::Store;
 use app::{Action, App, Effect, Mode, Row};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -167,10 +167,7 @@ fn event_loop(
             tail = None;
         }
         if let (Some(t), Some(log)) = (tail.as_mut(), app.log.as_mut()) {
-            let bytes = t.poll(store.root());
-            if !bytes.is_empty() {
-                log.push(&bytes);
-            }
+            t.update(store.root(), log);
         }
         if let Some((handle, rx, action)) = running.take() {
             match rx.try_recv() {
@@ -210,24 +207,37 @@ impl LogTail {
         LogTail { path, reader: None }
     }
 
-    /// New bytes since the last call (none if the file cannot be read).
-    fn poll(&mut self, root: &std::path::Path) -> Vec<u8> {
-        if self.reader.is_none() {
-            let Ok(mut reader) = crate::rotate::LogReader::open(root, &self.path) else {
-                return Vec::new();
-            };
-            if reader.tail(root, Some(LOG_START), None).is_err() {
-                return Vec::new();
+    fn update(&mut self, root: &Path, log: &mut app::LogView) {
+        match self.poll(root) {
+            Ok(Some(bytes)) => {
+                log.read_error = None;
+                if !bytes.is_empty() {
+                    log.push(&bytes);
+                }
             }
+            // Publication is transient; leave the view unchanged until the next poll.
+            Ok(None) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => log.read_error = Some(e.kind()),
+        }
+    }
+
+    /// New bytes since the last call, or `None` while rotation is publishing.
+    /// A missing log is retried on the next poll.
+    fn poll(&mut self, root: &Path) -> io::Result<Option<Vec<u8>>> {
+        use crate::rotate::{Chunk, LogReader};
+        if self.reader.is_none() {
+            let mut reader = LogReader::open(root, &self.path)?;
+            reader.tail(root, Some(LOG_START), None)?;
             self.reader = Some(reader);
         }
+        let reader = self.reader.as_mut().expect("log file was opened");
         let mut buf = Vec::new();
-        if let Some(reader) = &mut self.reader
-            && reader.read(root, None, &mut buf).is_err()
-        {
-            buf.clear();
+        match reader.read(root, None, &mut buf)? {
+            Chunk::Busy => Ok(None),
+            Chunk::Read => Ok(Some(buf)),
+            Chunk::Changed => unreachable!("following has no finite window"),
         }
-        buf
     }
 }
 
@@ -275,14 +285,18 @@ mod tests {
 
         /// A service record; `running` starts a real detached process.
         fn add(&mut self, scope: &str, name: &str, running: bool) {
-            let (pid, pgid, start_time) = if running {
+            self.add_fixture(scope, name, running.then_some("60"));
+        }
+
+        fn add_fixture(&mut self, scope: &str, name: &str, ticks: Option<&str>) {
+            let (pid, pgid, start_time) = if let Some(ticks) = ticks {
                 let mut cmd = if cfg!(windows) {
                     let mut c = Command::new("ping");
-                    c.args(["-n", "60", "127.0.0.1"]);
+                    c.args(["-n", ticks, "127.0.0.1"]);
                     c
                 } else {
                     let mut c = Command::new("sleep");
-                    c.arg("60");
+                    c.arg(ticks);
                     c
                 };
                 cmd.stdin(Stdio::null())
@@ -342,6 +356,10 @@ mod tests {
             app.handle_key(key(KeyCode::Right));
             assert!(app.items().contains(&target), "{target:?} not shown");
             app.cursor = Some(target);
+            self.confirm_x(app, caller_scope)
+        }
+
+        fn confirm_x(&self, app: &mut App, caller_scope: &str) -> Action {
             app.handle_key(key(KeyCode::Char('x')));
             let Effect::Run(action) = app.handle_key(key(KeyCode::Char('y'))) else {
                 panic!("x did not ask to run anything: {:?}", app.notice);
@@ -374,12 +392,20 @@ mod tests {
     }
 
     #[test]
-    fn x_stops_an_own_running_service() {
+    fn keyboard_stop_keeps_selection_for_logs_and_removal() {
         let mut h = Home::new("stop");
         h.add("mine", "web", true);
         let mut app = h.app("mine");
         assert_eq!(app.rows[0].status, "running");
-        let action = h.x(&mut app, svc("mine", "web"), "mine");
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.cursor, Some(svc("mine", "web")));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(matches!(app.mode, Mode::Confirm(Action::Stop { .. })));
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Effect::None);
+        assert_eq!(app.mode, Mode::Normal);
+        refresh(&h.store, &mut app).unwrap();
+        assert_eq!(app.rows[0].status, "running");
+        let action = h.confirm_x(&mut app, "mine");
         assert_eq!(
             action,
             Action::Stop {
@@ -390,15 +416,48 @@ mod tests {
         let notice = app.notice.clone().unwrap();
         assert!(!notice.error, "{notice:?}");
         assert!(notice.text.starts_with("mine/web: stopped"), "{notice:?}");
-        // The next refreshes show it exited (on Windows the terminated job
-        // can take a moment to empty).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.rows[0].status != "exited" && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100));
-            refresh(&h.store, &mut app).unwrap();
-        }
-        assert_eq!(app.rows[0].status, "exited");
+        wait_for_exit(&h.store, &mut app);
         assert!(app.reasons.is_empty());
+        assert_eq!(app.cursor, Some(svc("mine", "web")));
+        let Effect::OpenLog(path) = app.handle_key(key(KeyCode::Char('l'))) else {
+            panic!("retained log did not open");
+        };
+        LogTail::new(path.clone()).update(h.store.root(), app.log.as_mut().unwrap());
+        assert_eq!(app.log.as_ref().unwrap().all_lines(), ["hello"]);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.cursor, Some(svc("mine", "web")));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(matches!(app.mode, Mode::Confirm(Action::Remove { .. })));
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Effect::None);
+        assert!(path.is_file());
+        assert!(h.store.get("mine", "web").unwrap().is_some());
+        assert!(matches!(
+            h.confirm_x(&mut app, "mine"),
+            Action::Remove { .. }
+        ));
+        assert!(app.rows.is_empty());
+        assert!(!path.exists());
+    }
+
+    fn wait_for_exit(store: &Store, app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.rows[0].is_exited() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+            refresh(store, app).unwrap();
+        }
+        assert!(app.rows[0].is_exited());
+    }
+
+    #[test]
+    fn natural_exit_leaves_a_selected_record() {
+        let mut h = Home::new("natural-exit");
+        h.add_fixture("mine", "short", Some("2"));
+        let mut app = h.app("mine");
+        app.handle_key(key(KeyCode::Down));
+        wait_for_exit(&h.store, &mut app);
+        assert_eq!(app.cursor, Some(svc("mine", "short")));
+        assert_eq!(app.action_hints(), Some("x Remove record · l View logs"));
+        assert!(h.store.log_path("mine", "short").exists());
     }
 
     #[test]
@@ -499,10 +558,17 @@ mod tests {
         let path = h.store.log_path("test", "x");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut t = LogTail::new(path.clone());
-        assert!(t.poll(root).is_empty()); // no file yet
+        let mut log = app::LogView::default();
+        t.update(root, &mut log);
+        assert_eq!(log.read_error, Some(io::ErrorKind::NotFound));
+        std::fs::write(&path, "").unwrap();
+        t.update(root, &mut log);
+        assert_eq!(log.read_error, None);
+        assert!(log.all_lines().is_empty());
         std::fs::write(&path, "one\n").unwrap();
-        assert_eq!(t.poll(root), b"one\n");
-        assert!(t.poll(root).is_empty());
+        t.update(root, &mut log);
+        assert_eq!(log.all_lines(), ["one"]);
+        assert!(t.poll(root).unwrap().unwrap().is_empty());
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -510,14 +576,19 @@ mod tests {
             .unwrap();
         f.write_all(b"two\n").unwrap();
         drop(f);
-        assert_eq!(t.poll(root), b"two\n");
+        t.update(root, &mut log);
+        assert_eq!(log.all_lines(), ["one", "two"]);
         let _lock = h.store.lock().unwrap();
         assert!(
             crate::rotate::copy_truncate(root, &path, 1, Instant::now() + Duration::from_secs(5))
                 .unwrap()
         );
         std::fs::write(&path, "a longer new log\n").unwrap();
-        assert_eq!(t.poll(root), b"a longer new log\n");
-        assert!(t.poll(root).is_empty());
+        t.update(root, &mut log);
+        assert_eq!(log.read_error, None);
+        assert_eq!(log.all_lines(), ["one", "two", "a longer new log"]);
+        assert!(t.poll(root).unwrap().unwrap().is_empty());
+        std::fs::write(&path, "short\n").unwrap(); // truncated without rotation
+        assert_eq!(t.poll(root).unwrap().unwrap(), b"short\n");
     }
 }
