@@ -27,7 +27,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const MAX_COPY: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_COPY: u64 = 64 * 1024 * 1024;
 pub const COPY_TIME: Duration = Duration::from_millis(250);
 const BLOCK: usize = 64 * 1024;
 
@@ -460,6 +460,26 @@ mod tests {
         assert!(rename_if_over(&ev, 2).unwrap());
         assert!(!ev.exists());
         assert_eq!(fs::read_to_string(rotated(&ev)).unwrap(), "x\n");
+    }
+
+    #[test]
+    fn over_copy_limit_preserves_current_and_prior_logs() {
+        let (d, log) = setup();
+        let prior = rotated(&log);
+        let mut live = File::create(&log).unwrap();
+        live.write_all(b"current\n").unwrap();
+        live.set_len(MAX_COPY + 1).unwrap();
+        drop(live);
+        fs::write(&prior, b"prior\n").unwrap();
+
+        assert!(!copy_truncate(d.path(), &log, MAX_COPY - 1, deadline()).unwrap());
+        let mut live = File::open(&log).unwrap();
+        assert_eq!(live.metadata().unwrap().len(), MAX_COPY + 1);
+        let mut prefix = [0; 8];
+        live.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"current\n");
+        assert_eq!(fs::read(&prior).unwrap(), b"prior\n");
+        assert_eq!(fs::read_dir(log.parent().unwrap()).unwrap().count(), 2);
     }
 
     #[test]

@@ -1057,9 +1057,16 @@ rotation for that setting.
   across its rotation pass, and examines at most 128 directory entries and
   attempts two copies (explicit `gc`: 1024 entries and eight attempts).
   This is a bounded scan, not a guarantee that every log will be visited.
-  Busy locks, slow storage and oversized logs can defer rotation; a log
-  over the copy limit is left intact, not clipped. These are work budgets,
-  not hard elapsed-time limits (a filesystem call can block) or disk quotas.
+  Busy locks and slow storage can defer rotation to a later pass. These are
+  work budgets, not hard elapsed-time limits (a filesystem call can block)
+  or disk quotas.
+- **Oversized service logs.** `log_max_size` must be less than 64 MiB; choose
+  a lower threshold to leave room for growth between passes. A log already
+  larger than 64 MiB is left intact and won't rotate by waiting, even with
+  rotation enabled. To recover, stop the service and confirm it is no longer
+  writing. Move the oversized log to a separate private archive without
+  overwriting any existing archive, then restart the service so taba creates
+  a fresh log. The copy limit does not apply to `events_max_size`.
 - **How.** A running service writes to the log through the file descriptor
   (macOS, Linux) or handle (Windows) it inherited, opened in append mode,
   which taba cannot reopen inside it. Taba first stages a private copy

@@ -225,7 +225,18 @@ impl Config {
                 "gc_grace" => cfg.gc_grace = dur(value)?,
                 "log_retention" => cfg.log_retention = dur(value)?,
                 "stop_timeout" => cfg.stop_timeout = dur(value)?,
-                "log_max_size" => cfg.log_max_size = size(value)?,
+                "log_max_size" => {
+                    let threshold = size(value)?;
+                    if threshold.is_some_and(|n| n >= crate::rotate::MAX_COPY) {
+                        return Err(config_error(
+                            &path,
+                            key,
+                            "must be less than 64 MiB (the service-log copy limit), or \"none\""
+                                .into(),
+                        ));
+                    }
+                    cfg.log_max_size = threshold;
+                }
                 "events_max_size" => cfg.events_max_size = size(value)?,
                 other => cfg.unknown.push(other.to_string()),
             }
@@ -310,6 +321,31 @@ mod tests {
         assert!(parse_size("10TB").is_err());
         assert!(parse_size("-1").is_err());
         assert!(parse_size("99999999999999999999GB").is_err());
+    }
+
+    #[test]
+    fn only_service_log_threshold_is_bound_by_the_copy_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let limit = crate::rotate::MAX_COPY;
+        for bytes in [limit - 1, limit, limit + 1] {
+            std::fs::write(&path, format!("log_max_size = \"{bytes}B\"\n")).unwrap();
+            if bytes < limit {
+                assert_eq!(Config::load(dir.path()).unwrap().log_max_size, Some(bytes));
+            } else {
+                let error = Config::load(dir.path()).unwrap_err();
+                assert_eq!(error.code, "E_CONFIG");
+                assert!(error.message.contains("log_max_size"));
+                assert!(error.message.contains("less than 64 MiB"));
+            }
+            std::fs::write(
+                &path,
+                format!("log_max_size = \"none\"\nevents_max_size = \"{bytes}B\"\n"),
+            )
+            .unwrap();
+            assert_eq!(Config::load(dir.path()).unwrap().log_max_size, None);
+            assert_eq!(events_max_size(dir.path()), Some(bytes));
+        }
     }
 
     #[test]
