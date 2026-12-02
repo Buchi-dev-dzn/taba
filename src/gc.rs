@@ -9,7 +9,7 @@ use crate::{
     util::{parse_rfc3339, rfc3339},
 };
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest lazy cleanup waits for one service after its graceful stop
 /// request; a slower service is forced by a later cleanup, after `stop_timeout`.
@@ -210,7 +210,7 @@ fn collect_with(
         }
     }
     if !dry && let Some(max) = cfg.log_max_size {
-        rotate_logs(store, max);
+        rotate_logs(store, max, explicit);
     }
     if !dry && limit == usize::MAX {
         let _lock = store.lock()?;
@@ -242,15 +242,38 @@ fn collect_with(
 /// Rotates the logs of existing services, running or not, that grew past
 /// `max` bytes (see `crate::rotate`). Best effort and never waits: a busy
 /// state lock or a failed rotation leaves the log to a later cleanup.
-fn rotate_logs(store: &Store, max: u64) {
-    let Ok(logs) = store.record_logs() else {
-        return;
-    };
-    for log in logs {
-        if log.metadata().is_ok_and(|m| m.len() > max)
-            && let Ok(Some(_lock)) = store.try_lock()
+fn rotate_logs(store: &Store, max: u64, explicit: bool) {
+    rotate_logs_before(
+        store,
+        max,
+        explicit,
+        Instant::now() + crate::rotate::COPY_TIME,
+    );
+}
+
+fn rotate_logs_before(store: &Store, max: u64, explicit: bool, deadline: Instant) {
+    let (scan, mut attempts) = if explicit { (1024, 8) } else { (128, 2) };
+    for (scope, name) in store.rotation_candidates(scan, deadline) {
+        if attempts == 0 || Instant::now() >= deadline {
+            break;
+        }
+        let log = store.log_path(&scope, &name);
+        if !log
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > max)
         {
-            let _ = crate::rotate::copy_truncate(&log, max);
+            continue;
+        }
+        let Ok(Some(_lock)) = store.try_lock() else {
+            break;
+        };
+        // A just-started service uses an offset in this generation for
+        // its readiness check. Leave its log alone until startup finishes.
+        if store.get(&scope, &name).is_ok_and(|s| s.is_some())
+            && store.live_op(&scope, &name).is_ok_and(|op| op.is_none())
+        {
+            attempts -= 1;
+            let _ = crate::rotate::copy_truncate(store.root(), &log, max, deadline);
         }
     }
 }
@@ -555,6 +578,14 @@ mod tests {
         };
         let ops = FakeOps::at(T0);
         explicit(&ops, &t.0, &c);
+        // Best effort can defer under load. Retry the production path
+        // before checking retention, which does not depend on timing.
+        for _ in 0..4 {
+            if crate::rotate::rotated(&log).exists() {
+                break;
+            }
+            explicit(&ops, &t.0, &c);
+        }
         // The live record's log is rotated, not deleted.
         let rotated = crate::rotate::rotated(&log);
         assert_eq!(std::fs::read(&rotated).unwrap(), b"0123456789");
@@ -567,6 +598,35 @@ mod tests {
         assert_eq!(orphans, [log.clone(), rotated.clone()]);
         explicit(&ops, &t.0, &c);
         assert!(!log.exists() && !rotated.exists());
+    }
+
+    #[test]
+    fn rotation_defers_an_in_flight_start_and_bounds_the_lazy_pass() {
+        let t = store("rotate-budget");
+        scope(&t.0, None);
+        for name in ["waiting", "one", "two", "three"] {
+            service(&t.0, name);
+            std::fs::write(t.0.log_path(SCOPE, name), b"lines\n").unwrap();
+        }
+        t.0.put_op(SCOPE, "waiting", &OpLock::mine("start", "test"))
+            .unwrap();
+        let archive = |name| crate::rotate::rotated(&t.0.log_path(SCOPE, name));
+        rotate_logs_before(&t.0, 1, false, Instant::now() + Duration::from_secs(5));
+        assert!(!archive("waiting").exists());
+        assert_eq!(
+            ["one", "two", "three"]
+                .into_iter()
+                .filter(|name| archive(name).exists())
+                .count(),
+            2
+        );
+        t.0.release_op(SCOPE, "waiting").unwrap();
+        rotate_logs_before(&t.0, 1, true, Instant::now() + Duration::from_secs(5));
+        assert!(
+            ["waiting", "one", "two", "three"]
+                .into_iter()
+                .all(|name| archive(name).exists())
+        );
     }
 
     #[test]

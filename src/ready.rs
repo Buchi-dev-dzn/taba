@@ -2,9 +2,9 @@
 
 use crate::state::Service;
 use regex::Regex;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,7 +60,13 @@ pub enum Outcome {
 
 /// Waits until `check` passes for `svc`, the process exits, or `timeout`
 /// passes. `log_offset` is where this instance's output starts in the log.
-pub fn wait(svc: &Service, check: &ReadySpec, timeout: Duration, log_offset: u64) -> Outcome {
+pub fn wait(
+    root: &Path,
+    svc: &Service,
+    check: &ReadySpec,
+    timeout: Duration,
+    log_offset: u64,
+) -> Outcome {
     let start = Instant::now();
     let deadline = start + timeout;
     loop {
@@ -70,7 +76,7 @@ pub fn wait(svc: &Service, check: &ReadySpec, timeout: Duration, log_offset: u64
         let ok = match check {
             ReadySpec::Tcp => svc.port.is_some_and(tcp_ready),
             ReadySpec::Http(path) => svc.port.is_some_and(|p| http_ready(p, path)),
-            ReadySpec::Log(re) => log_matches(svc, re, log_offset),
+            ReadySpec::Log(re) => log_matches(root, svc, re, log_offset),
         };
         let ms = start.elapsed().as_millis() as u64;
         if ok {
@@ -166,21 +172,26 @@ fn http_ready(port: u16, path: &str) -> bool {
     false
 }
 
-fn log_matches(svc: &Service, re: &Regex, offset: u64) -> bool {
-    let Ok(mut f) = File::open(&svc.log_path) else {
+fn log_matches(root: &Path, svc: &Service, re: &Regex, offset: u64) -> bool {
+    use crate::rotate::{Chunk, LogReader};
+    let Ok(mut log) = LogReader::open(root, &svc.log_path) else {
         return false;
     };
-    // A log rotated since the start (truncated in place) is read whole.
-    let offset = match f.metadata() {
-        Ok(m) if m.len() < offset => 0,
-        _ => offset,
-    };
-    if f.seek(SeekFrom::Start(offset)).is_err() {
+    let Ok(window) = log.snapshot(root) else {
         return false;
-    }
+    };
+    // New instances are protected by their startup operation lock. For an
+    // existing service the offset is zero, and a raced snapshot is retried
+    // by the next readiness poll rather than mixing two generations.
+    log.pos = offset.min(window.end);
     let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
-        return false;
+    let mut block = Vec::new();
+    while log.pos < window.end {
+        if !matches!(log.read(root, Some(window), &mut block), Ok(Chunk::Read)) || block.is_empty()
+        {
+            return false;
+        }
+        buf.extend_from_slice(&block);
     }
     // CRLF line ends (Windows programs) are matched like LF, so that `$`
     // works at the end of a line.

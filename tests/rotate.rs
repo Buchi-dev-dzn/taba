@@ -146,7 +146,14 @@ fn run_rotates_a_full_log_before_starting_and_defaults_keep_rotation_off() {
     // No config: rotation is opt-in, including for a log already past the
     // documented 10 MiB example cap.
     let log = start("web");
+    let big = vec![b'z'; 11 * 1024 * 1024];
+    std::fs::write(&log, &big).unwrap();
+    start("web");
+    assert!(!rotated(&log).exists());
+    assert!(std::fs::read(&log).unwrap().starts_with(&big));
+
     let big = vec![b'z'; 2000];
+    configure(&f, "events_max_size = \"1KB\"\n");
     std::fs::write(&log, &big).unwrap();
     start("web");
     assert!(!rotated(&log).exists());
@@ -183,20 +190,36 @@ fn run_rotates_a_full_log_before_starting_and_defaults_keep_rotation_off() {
 fn events_jsonl_rotates_at_its_cap() {
     let f = Fixture::new("rotate-events");
     let a = &f.wt_a;
-    configure(&f, "events_max_size = \"1KB\"\n");
     let events = f.home().join("events.jsonl");
     let filler = format!(
         "{}\n",
         serde_json::json!({ "event": "filler", "pad": "p".repeat(1100) })
     );
-    std::fs::write(&events, &filler).unwrap();
 
     // Any event: a new scope's lease is `created` by its first `run`.
-    let run = |dir: &Path| {
-        let out = f.taba(dir, &["run", "--name", "web", "--json", "--", PY, "-c", HI]);
+    let run = |dir: &Path, scope: &str| {
+        let out = f.taba(
+            dir,
+            &[
+                "run", "--scope", scope, "--name", "web", "--json", "--", PY, "-c", HI,
+            ],
+        );
         assert_eq!(exit(&out), 0, "{}", text(&out));
     };
-    run(a);
+    // Service log rotation alone leaves events untouched, as does no config.
+    let default_filler = filler.repeat(11 * 1024);
+    std::fs::create_dir_all(f.home()).unwrap();
+    std::fs::write(&events, &default_filler).unwrap();
+    run(&f.wt_b, "default-events");
+    assert!(!rotated(&events).exists());
+    assert!(len(&events) > default_filler.len() as u64);
+    configure(&f, "log_max_size = \"1KB\"\n");
+    run(a, "service-only");
+    assert!(!rotated(&events).exists());
+
+    configure(&f, "events_max_size = \"1KB\"\n");
+    std::fs::write(&events, &filler).unwrap();
+    run(a, "events-enabled");
     assert_eq!(std::fs::read_to_string(rotated(&events)).unwrap(), filler);
     let now = f.events();
     assert!(
@@ -206,7 +229,7 @@ fn events_jsonl_rotates_at_its_cap() {
 
     // Under the cap nothing moves.
     let kept = std::fs::read_to_string(&events).unwrap();
-    run(&f.wt_b);
+    run(&f.wt_b, "under-cap");
     let after = std::fs::read_to_string(&events).unwrap();
     assert!(after.starts_with(&kept) && after.len() > kept.len());
     assert_eq!(std::fs::read_to_string(rotated(&events)).unwrap(), filler);

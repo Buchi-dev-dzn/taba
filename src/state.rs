@@ -5,11 +5,12 @@
 //! ```text
 //! services/<scope>/<name>.json   service records (v0.1 fields + optional v0.2 fields)
 //! logs/<scope>/<name>.log         service output
-//! logs/<scope>/<name>.log.1       its previous `log_max_size` bytes (rotated)
+//! logs/<scope>/<name>.log.1       its previous generation, if rotation is enabled
 //! ops/<scope>/<name>.json         in-flight mutation of one service (operation lock)
 //! inputs/<scope>/<name>.fifo      input of a service started with `run --interactive` (Unix)
 //! events.jsonl                    append-only audit log
 //! events.jsonl.1                  its previous generation (`events_max_size`)
+//! log-rotation.lock               coordinates log publication with readers
 //! env.key                         random key for `env_hash` (see `env_fingerprint`)
 //! version                         state schema version
 //! lock                            global lock (flock / LockFileEx)
@@ -778,15 +779,67 @@ impl Store {
             .collect())
     }
 
-    /// The current `<name>.log` files of existing service records (not
-    /// their rotated `.1` files): the logs `log_max_size` applies to.
-    pub fn record_logs(&self) -> io::Result<Vec<PathBuf>> {
-        Ok(self
-            .scan_logs()?
-            .into_iter()
-            .filter(|(p, r)| *r && p.extension().is_some_and(|x| x == "log"))
-            .map(|(p, _)| p)
-            .collect())
+    /// A bounded sample of service log names. Count both scope and file
+    /// entries, including skipped entries. The caller rechecks records
+    /// and operations under the state lock before changing any log.
+    pub fn rotation_candidates(
+        &self,
+        mut remaining: usize,
+        deadline: std::time::Instant,
+    ) -> Vec<(String, String)> {
+        fn next<T>(
+            iter: &mut impl Iterator<Item = T>,
+            remaining: &mut usize,
+            deadline: std::time::Instant,
+        ) -> Option<T> {
+            if *remaining == 0 || std::time::Instant::now() >= deadline {
+                return None;
+            }
+            let entry = iter.next()?;
+            *remaining -= 1;
+            Some(entry)
+        }
+
+        let mut candidates = Vec::new();
+        let logs = self.root.join("logs");
+        if !logs
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && crate::rotate::ordinary(&m))
+        {
+            return candidates;
+        }
+        let Ok(mut scopes) = fs::read_dir(logs) else {
+            return candidates;
+        };
+        while let Some(scope) = next(&mut scopes, &mut remaining, deadline) {
+            let Ok(scope) = scope else { continue };
+            let Ok(id) = scope.file_name().into_string() else {
+                continue;
+            };
+            if validate_ident("scope", &id).is_err()
+                || !scope
+                    .path()
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && crate::rotate::ordinary(&m))
+            {
+                continue;
+            }
+            let Ok(mut files) = fs::read_dir(scope.path()) else {
+                continue;
+            };
+            while let Some(file) = next(&mut files, &mut remaining, deadline) {
+                let Ok(file) = file else { continue };
+                let Ok(basename) = file.file_name().into_string() else {
+                    continue;
+                };
+                if let Some(name) = basename.strip_suffix(".log")
+                    && validate_ident("name", name).is_ok()
+                {
+                    candidates.push((id.clone(), name.to_owned()));
+                }
+            }
+        }
+        candidates
     }
 
     /// Every `<name>.log` and `<name>.log.1` under `logs/`, with whether

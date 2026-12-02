@@ -21,8 +21,7 @@ use crate::scope::{self, Caller};
 use crate::state::Store;
 use app::{Action, App, Effect, Mode, Row};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use std::fs::File;
-use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
@@ -168,7 +167,7 @@ fn event_loop(
             tail = None;
         }
         if let (Some(t), Some(log)) = (tail.as_mut(), app.log.as_mut()) {
-            let bytes = t.poll();
+            let bytes = t.poll(store.root());
             if !bytes.is_empty() {
                 log.push(&bytes);
             }
@@ -203,39 +202,30 @@ fn event_loop(
 /// first, then whatever is appended.
 struct LogTail {
     path: PathBuf,
-    file: Option<File>,
-    pos: u64,
+    reader: Option<crate::rotate::LogReader>,
 }
 
 impl LogTail {
     fn new(path: PathBuf) -> LogTail {
-        LogTail {
-            path,
-            file: None,
-            pos: 0,
-        }
+        LogTail { path, reader: None }
     }
 
     /// New bytes since the last call (none if the file cannot be read).
-    fn poll(&mut self) -> Vec<u8> {
-        if self.file.is_none() {
-            let Ok(f) = File::open(&self.path) else {
+    fn poll(&mut self, root: &std::path::Path) -> Vec<u8> {
+        if self.reader.is_none() {
+            let Ok(mut reader) = crate::rotate::LogReader::open(root, &self.path) else {
                 return Vec::new();
             };
-            let len = f.metadata().map_or(0, |m| m.len());
-            self.pos = len.saturating_sub(LOG_START);
-            self.file = Some(f);
-        }
-        let Some(f) = self.file.as_mut() else {
-            return Vec::new();
-        };
-        let len = f.metadata().map_or(0, |m| m.len());
-        if len < self.pos {
-            self.pos = 0; // truncated
+            if reader.tail(root, Some(LOG_START), None).is_err() {
+                return Vec::new();
+            }
+            self.reader = Some(reader);
         }
         let mut buf = Vec::new();
-        if f.seek(SeekFrom::Start(self.pos)).is_ok() && f.read_to_end(&mut buf).is_ok() {
-            self.pos += buf.len() as u64;
+        if let Some(reader) = &mut self.reader
+            && reader.read(root, None, &mut buf).is_err()
+        {
+            buf.clear();
         }
         buf
     }
@@ -505,13 +495,14 @@ mod tests {
     #[test]
     fn log_tail_reads_and_follows() {
         let h = Home::new("tail");
-        let path = h.dir.join("x.log");
-        std::fs::create_dir_all(&h.dir).unwrap();
+        let root = &h.dir;
+        let path = h.store.log_path("test", "x");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut t = LogTail::new(path.clone());
-        assert!(t.poll().is_empty()); // no file yet
+        assert!(t.poll(root).is_empty()); // no file yet
         std::fs::write(&path, "one\n").unwrap();
-        assert_eq!(t.poll(), b"one\n");
-        assert!(t.poll().is_empty());
+        assert_eq!(t.poll(root), b"one\n");
+        assert!(t.poll(root).is_empty());
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -519,8 +510,14 @@ mod tests {
             .unwrap();
         f.write_all(b"two\n").unwrap();
         drop(f);
-        assert_eq!(t.poll(), b"two\n");
-        std::fs::write(&path, "new\n").unwrap(); // truncated and rewritten
-        assert_eq!(t.poll(), b"new\n");
+        assert_eq!(t.poll(root), b"two\n");
+        let _lock = h.store.lock().unwrap();
+        assert!(
+            crate::rotate::copy_truncate(root, &path, 1, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+        );
+        std::fs::write(&path, "a longer new log\n").unwrap();
+        assert_eq!(t.poll(root), b"a longer new log\n");
+        assert!(t.poll(root).is_empty());
     }
 }

@@ -1175,11 +1175,11 @@ pub fn cmd_attach(a: AttachArgs) -> Result<Option<Output>> {
         force_reason: reason.as_deref(),
     };
     let svc = access.attach(None)?;
-    let (log, pos) = open_tail(&svc)?;
+    let log = open_tail(&store, &svc)?;
     if std::io::stdin().is_terminal() {
-        view(access, &svc, log, pos, true, false)
+        view(access, &svc, log, true, false)
     } else {
-        forward_pipe(access, &svc, log, pos)
+        forward_pipe(access, &svc, log)
     }?;
     Ok(None)
 }
@@ -1195,16 +1195,18 @@ pub(crate) fn attach_from_ui(store: &Store, caller: &Caller, target: &str) -> Re
         force_reason: None,
     };
     let svc = access.attach(None)?;
-    let (log, pos) = open_tail(&svc)?;
-    view(access, &svc, log, pos, true, true)
+    let log = open_tail(store, &svc)?;
+    view(access, &svc, log, true, true)
 }
 
 /// `taba logs -f` on a terminal, for an interactive service: read-only
 /// until `i`. `log` is positioned after what was already printed.
-pub(crate) fn follow(store: &Store, caller: &Caller, svc: &Service, log: File) -> Result<()> {
-    use std::io::Seek;
-    let mut log = log;
-    let pos = log.stream_position()?;
+pub(crate) fn follow(
+    store: &Store,
+    caller: &Caller,
+    svc: &Service,
+    log: crate::rotate::LogReader,
+) -> Result<()> {
     let id = svc.id();
     let access = Access {
         store,
@@ -1213,15 +1215,14 @@ pub(crate) fn follow(store: &Store, caller: &Caller, svc: &Service, log: File) -
         verb: "attach",
         force_reason: None,
     };
-    view(access, svc, log, pos, false, false)
+    view(access, svc, log, false, false)
 }
 
-fn open_tail(svc: &Service) -> Result<(File, u64)> {
-    let mut log = File::open(&svc.log_path)
+fn open_tail(store: &Store, svc: &Service) -> Result<crate::rotate::LogReader> {
+    let mut log = crate::rotate::LogReader::open(store.root(), &svc.log_path)
         .map_err(|e| TabaError::state(format!("cannot open {}: {e}", svc.log_path.display())))?;
-    let end = log.metadata()?.len();
-    let pos = crate::log_tail_start(&mut log, 0, end, 20)?;
-    Ok((log, pos))
+    log.tail(store.root(), None, Some(20))?;
+    Ok(log)
 }
 
 /// Restores the terminal mode when the view ends, also on an error.
@@ -1266,12 +1267,11 @@ fn banner(id: &str, typing: bool, leave_to_ui: bool) {
 fn view(
     access: Access<'_>,
     svc: &Service,
-    mut log: File,
-    mut pos: u64,
+    mut log: crate::rotate::LogReader,
     mut typing: bool,
     leave_on_detach: bool,
 ) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::Write;
     let id = svc.id();
     let raw = RawMode::enable()?;
     banner(&id, typing, leave_on_detach);
@@ -1279,11 +1279,11 @@ fn view(
     let mut chunk = Vec::new();
     loop {
         let running = svc.is_running();
-        log.seek(SeekFrom::Start(pos))?;
-        chunk.clear();
-        log.read_to_end(&mut chunk)?;
+        let read = matches!(
+            log.read(access.store.root(), None, &mut chunk)?,
+            crate::rotate::Chunk::Read
+        );
         if !chunk.is_empty() {
-            pos += chunk.len() as u64;
             if stdout
                 .write_all(&crlf(&chunk))
                 .and_then(|_| stdout.flush())
@@ -1291,7 +1291,7 @@ fn view(
             {
                 break;
             }
-        } else if !running {
+        } else if read && !running {
             status(&format!("{id} exited"));
             break;
         }
@@ -1346,8 +1346,12 @@ fn view(
 
 /// `taba attach` from a pipe: forwards stdin until EOF, then shows the log
 /// a little longer so the answer to the last input is not cut off.
-fn forward_pipe(access: Access<'_>, svc: &Service, mut log: File, mut pos: u64) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+fn forward_pipe(
+    access: Access<'_>,
+    svc: &Service,
+    mut log: crate::rotate::LogReader,
+) -> Result<()> {
+    use std::io::Write;
     eprintln!(
         "taba: attached to {} (EOF detaches; the service keeps running)",
         svc.id()
@@ -1357,11 +1361,11 @@ fn forward_pipe(access: Access<'_>, svc: &Service, mut log: File, mut pos: u64) 
     let mut linger: Option<std::time::Instant> = None;
     let outcome = loop {
         let running = svc.is_running();
-        log.seek(SeekFrom::Start(pos))?;
-        chunk.clear();
-        log.read_to_end(&mut chunk)?;
+        let read = matches!(
+            log.read(access.store.root(), None, &mut chunk)?,
+            crate::rotate::Chunk::Read
+        );
         if !chunk.is_empty() {
-            pos += chunk.len() as u64;
             if stdout
                 .write_all(&chunk)
                 .and_then(|_| stdout.flush())
@@ -1369,7 +1373,7 @@ fn forward_pipe(access: Access<'_>, svc: &Service, mut log: File, mut pos: u64) 
             {
                 break "closed";
             }
-        } else if !running {
+        } else if read && !running {
             break "exited";
         }
         if let Some(t) = linger {

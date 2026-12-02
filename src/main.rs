@@ -34,7 +34,7 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use util::{local_timestamp, log_tail, tilde};
 
 #[derive(Parser)]
@@ -1546,7 +1546,12 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
     // (for example another program holding the file exclusively on Windows)
     // only means the log keeps growing until a later rotation succeeds.
     if let Some(max) = cfg.log_max_size {
-        let _ = rotate::copy_truncate(&log_path, max);
+        let _ = rotate::copy_truncate(
+            store.root(),
+            &log_path,
+            max,
+            Instant::now() + rotate::COPY_TIME,
+        );
     }
     let mut log = state::private_file()
         .append(true)
@@ -1688,7 +1693,7 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
 
     let outcome = match (&check, wait) {
         (_, Some(w)) if short.is_some_and(|s| s.port_wait) => ready::wait_for_port(&mut svc, w),
-        (Some(c), Some(w)) => ready::wait(&svc, c, w, log_offset),
+        (Some(c), Some(w)) => ready::wait(store.root(), &svc, c, w, log_offset),
         _ => {
             thread::sleep(Duration::from_millis(200));
             if svc.is_running() {
@@ -1757,7 +1762,7 @@ fn finish_existing(
 ) -> Result<Output> {
     let outcome = match (&check, wait) {
         (_, Some(w)) if short.is_some_and(|s| s.port_wait) => ready::wait_for_port(&mut svc, w),
-        (Some(c), Some(w)) => ready::wait(&svc, c, w, 0),
+        (Some(c), Some(w)) => ready::wait(store.root(), &svc, c, w, 0),
         _ => Outcome::Ready { ms: 0 },
     };
     if matches!(outcome, Outcome::Ready { .. }) {
@@ -2350,38 +2355,49 @@ fn cmd_logs(target: &str, follow: bool, tail: Option<u64>, json: bool) -> Result
         .get(&scope, &name)?
         .ok_or_else(|| not_found(&scope, &name))?;
     let peek = peek_scope(&store, &caller)?;
-    let mut file = File::open(&svc.log_path)
+    use rotate::{Chunk, LogReader};
+    let mut log = LogReader::open(store.root(), &svc.log_path)
         .map_err(|e| TabaError::state(format!("cannot open {}: {e}", svc.log_path.display())))?;
-    let end = file.metadata()?.len();
-    let min = if json {
-        end.saturating_sub(LOG_JSON_MAX_BYTES)
-    } else {
-        0
-    };
-    let start = match tail {
-        Some(lines) => log_tail_start(&mut file, min, end, lines)?,
-        None => min,
-    };
-    file.seek(SeekFrom::Start(start))?;
-    if json {
-        let mut buf = Vec::new();
-        file.take(end - start).read_to_end(&mut buf)?;
-        let body = json!({
-            "service": svc.id(),
-            "log_path": svc.log_path,
-            "log": String::from_utf8_lossy(&buf),
-            "truncated": start > 0,
-            "bytes_total": end,
-        });
-        let mut out = Output::new(body, String::new());
-        out.warnings = peek.warnings;
-        return Ok(Some(out));
-    }
+    let mut buf = Vec::new();
     let mut stdout = io::stdout().lock();
-    if tail.is_some() {
-        io::copy(&mut (&mut file).take(end - start), &mut stdout)?;
-    } else {
-        io::copy(&mut file, &mut stdout)?;
+    // A tail scan can race a publication. Retry before producing output;
+    // once bytes were streamed, do not splice a different generation in.
+    for attempt in 0..3 {
+        let window = log.tail(store.root(), json.then_some(LOG_JSON_MAX_BYTES), tail)?;
+        let start = log.pos;
+        loop {
+            match log.read(store.root(), Some(window), &mut buf)? {
+                Chunk::Busy => {
+                    log.snapshot(store.root())?;
+                    continue;
+                }
+                Chunk::Changed if log.pos == start && attempt < 2 => break,
+                Chunk::Changed if json => {
+                    return Err(io::Error::other("log changed while reading the tail").into());
+                }
+                Chunk::Changed => break,
+                Chunk::Read => {}
+            }
+            if json {
+                let body = json!({
+                    "service": svc.id(),
+                    "log_path": svc.log_path,
+                    "log": String::from_utf8_lossy(&buf),
+                    "truncated": start > 0,
+                    "bytes_total": window.end,
+                });
+                let mut out = Output::new(body, String::new());
+                out.warnings = peek.warnings;
+                return Ok(Some(out));
+            }
+            stdout.write_all(&buf)?;
+            if log.pos >= window.end || buf.is_empty() {
+                break;
+            }
+        }
+        if log.pos != start || start == window.end || attempt == 2 {
+            break;
+        }
     }
     stdout.flush()?;
     if !follow {
@@ -2391,28 +2407,22 @@ fn cmd_logs(target: &str, follow: bool, tail: Option<u64>, json: bool) -> Result
     if cfg!(unix) && svc.input.is_some() && io::stdin().is_terminal() && io::stdout().is_terminal()
     {
         drop(stdout);
-        input::follow(&store, &caller, &svc, file)?;
+        input::follow(&store, &caller, &svc, log)?;
         return Ok(None);
     }
-    let mut pos = file.stream_position()?;
-    let mut buf = Vec::new();
     loop {
         let running = svc.is_running();
-        if file.metadata()?.len() < pos {
-            // Rotated (copied to `.log.1` and truncated in place): the
-            // service now writes from the start of the same file.
-            pos = 0;
-        }
-        file.seek(SeekFrom::Start(pos))?;
-        buf.clear();
-        file.read_to_end(&mut buf)?;
-        if !buf.is_empty() {
-            pos += buf.len() as u64;
-            if stdout.write_all(&buf).and_then(|_| stdout.flush()).is_err() {
-                return Ok(None); // reader went away (e.g. `| head`)
+        if matches!(log.read(store.root(), None, &mut buf)?, Chunk::Read) {
+            if !buf.is_empty() {
+                if stdout.write_all(&buf).and_then(|_| stdout.flush()).is_err() {
+                    return Ok(None); // reader went away (e.g. `| head`)
+                }
+                // Drain a backlog without sleeping between full chunks.
+                continue;
             }
-        } else if !running {
-            return Ok(None);
+            if !running {
+                return Ok(None);
+            }
         }
         thread::sleep(Duration::from_millis(250));
     }
