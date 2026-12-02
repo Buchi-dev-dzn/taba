@@ -145,14 +145,7 @@ fn check_log_parent(root: &Path, path: &Path) -> io::Result<()> {
 /// Call under the state lock. No path is modified until the complete copy
 /// has been staged, and then no further copy is attempted after publication.
 pub fn copy_truncate(root: &Path, path: &Path, max: u64, deadline: Instant) -> io::Result<bool> {
-    copy_with_limits(
-        root,
-        path,
-        max,
-        deadline.min(Instant::now() + COPY_TIME),
-        MAX_COPY,
-        |_, _| Ok(()),
-    )
+    copy_with_limits(root, path, max, deadline, MAX_COPY, |_, _| Ok(()))
 }
 
 fn copy_with_limits(
