@@ -1,7 +1,7 @@
 //! Drawing the TUI: header with the logo, the scope tree or a log, the
 //! notice line and the key hints. Pure: renders `App` into a frame.
 
-use super::app::{App, Item, Mode, Row};
+use super::app::{Action, App, Item, Mode, Row};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -292,6 +292,7 @@ fn tree_lines(app: &App, colors: Colors, width: u16) -> (Vec<Line<'static>>, Opt
         .unwrap_or(1);
     let pid_w = shown
         .iter()
+        .filter(|r| !r.is_exited())
         .map(|r| r.pid.to_string().len())
         .max()
         .unwrap_or(1);
@@ -336,18 +337,27 @@ fn tree_lines(app: &App, colors: Colors, width: u16) -> (Vec<Line<'static>>, Opt
             if is_cursor {
                 cursor_line = Some(lines.len());
             }
+            let exited = r.is_exited();
+            // Put the status before the name so it survives narrow terminals.
+            let status = if exited {
+                "exited · record"
+            } else {
+                &r.status
+            };
             let mut spans = vec![
                 Span::raw(if is_cursor { "   > " } else { "     " }),
-                Span::styled("●", colors.dot(&r.status)),
-                Span::raw(format!(" {:<name_w$}  ", r.name)),
-                Span::styled(format!("{:<8}", r.status), colors.word(&r.status)),
-                Span::raw(format!(
+                Span::styled(if exited { "○" } else { "●" }, colors.dot(&r.status)),
+                Span::styled(format!(" {status}  "), colors.word(&r.status)),
+                Span::styled(format!("{:<name_w$}", r.name), colors.word(&r.status)),
+            ];
+            if !exited {
+                spans.push(Span::raw(format!(
                     "  {:<url_w$}  pid {:<pid_w$}  {:>3}",
                     r.url.as_deref().unwrap_or("-"),
                     r.pid,
                     age(app.now, r.start_time),
-                )),
-            ];
+                )));
+            }
             if let Some(by) = &r.locked_by {
                 spans.push(Span::styled(format!("   locked by {by}"), colors.dim()));
             } else if !r.borrowers.is_empty() {
@@ -416,7 +426,9 @@ fn body(app: &App, colors: Colors, area: Rect) -> Vec<Line<'static>> {
         let Some(log) = &app.log else {
             return Vec::new();
         };
-        let state = if log.scroll == 0 {
+        let state = if log.read_error.is_some() {
+            "unavailable".to_string()
+        } else if log.scroll == 0 {
             "following".to_string()
         } else {
             format!("{} lines up · End follows", log.scroll)
@@ -427,7 +439,16 @@ fn body(app: &App, colors: Colors, area: Rect) -> Vec<Line<'static>> {
             Span::styled(format!("  ({state})"), colors.dim()),
         ])];
         let all = log.all_lines();
-        let room = height.saturating_sub(1);
+        let feedback = match log.read_error {
+            Some(std::io::ErrorKind::NotFound) => Some(" No log file found."),
+            Some(_) => Some(" Log unavailable: could not read file."),
+            None if all.is_empty() => Some(" Log file is empty."),
+            None => None,
+        };
+        if let Some(text) = feedback {
+            out.push(Line::styled(text, colors.dim()));
+        }
+        let room = height.saturating_sub(out.len());
         let end = all.len().saturating_sub(log.scroll);
         let start = end.saturating_sub(room);
         out.extend(all[start..end].iter().map(|l| Line::raw(format!(" {l}"))));
@@ -479,26 +500,34 @@ fn notice(app: &App, colors: Colors) -> Option<Line<'static>> {
     None
 }
 
-fn footer(app: &App) -> Line<'static> {
+fn footer(app: &App) -> Vec<Line<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
     match &app.mode {
-        Mode::Confirm(action) => Line::from(vec![
-            Span::styled(format!(" {}", action.question()), bold),
-            Span::raw("   y yes · any other key cancels"),
-        ]),
-        Mode::Filter => Line::from(vec![
+        Mode::Confirm(action) => {
+            let mut lines = vec![Line::styled(format!(" {}", action.question()), bold)];
+            if matches!(action, Action::Remove { .. }) {
+                lines.push(Line::raw(" Also deletes saved log, if present."));
+            }
+            lines.push(Line::raw(" y yes · any other key cancels"));
+            lines
+        }
+        Mode::Filter => vec![Line::from(vec![
             Span::styled(format!(" /{}▏", app.filter), bold),
             Span::raw("   Enter keep · Esc clear"),
-        ]),
-        Mode::Logs => Line::raw(format!(
-            " ↑↓ PgUp PgDn scroll   End follow{}   Esc back   q quit",
+        ])],
+        Mode::Logs => vec![Line::raw(format!(
+            " Esc back   ↑↓ PgUp PgDn scroll   End follow{}   q quit",
             if app.can_attach() { "   i input" } else { "" }
-        )),
-        Mode::Normal => Line::raw(format!(
-            " ↑↓ move   ←→ / space collapse·expand   x {}   l logs{}   / filter   q quit",
-            app.x_label(),
-            if app.can_attach() { "   i input" } else { "" }
-        )),
+        ))],
+        Mode::Normal => {
+            let mut lines = Vec::new();
+            if let Some(hints) = app.action_hints() {
+                let input = if app.can_attach() { " · i input" } else { "" };
+                lines.push(Line::raw(format!(" {hints}{input}")));
+            }
+            lines.push(Line::raw(" ↑↓ move  ←→/space fold  / filter  q quit"));
+            lines
+        }
     }
 }
 
@@ -506,6 +535,7 @@ pub fn render(f: &mut Frame, app: &App, colors: Colors) {
     let area = f.area();
     let head = header(app, colors, area.width);
     let note = notice(app, colors);
+    let hints = footer(app);
     let rule = Line::styled("─".repeat(area.width as usize), colors.dim());
     let [h, s1, b, s2, n, foot] = Layout::vertical([
         Constraint::Length(head.len() as u16),
@@ -513,7 +543,7 @@ pub fn render(f: &mut Frame, app: &App, colors: Colors) {
         Constraint::Min(0),
         Constraint::Length(1),
         Constraint::Length(u16::from(note.is_some())),
-        Constraint::Length(1),
+        Constraint::Length(hints.len() as u16),
     ])
     .areas(area);
     f.render_widget(Paragraph::new(head), h);
@@ -523,7 +553,7 @@ pub fn render(f: &mut Frame, app: &App, colors: Colors) {
     if let Some(note) = note {
         f.render_widget(Paragraph::new(note), n);
     }
-    f.render_widget(Paragraph::new(footer(app)), foot);
+    f.render_widget(Paragraph::new(hints), foot);
 }
 
 #[cfg(test)]
@@ -583,17 +613,17 @@ mod tests {
             "─".repeat(80),
             " ▾ login-fix  (current)                                               2 running"
                 .into(),
-            "     ● api     running   http://localhost:4103  pid 9103   2h".into(),
-            "   > ● web     running   http://localhost:4104  pid 9104   2h".into(),
+            "     ● running  api     http://localhost:4103  pid 9103   2h".into(),
+            "   > ● running  web     http://localhost:4104  pid 9104   2h".into(),
             " ▸ billing                                                 1 running · 1 exited"
                 .into(),
             " ▸ docs                                                               1 running"
                 .into(),
             String::new(),
             String::new(),
-            String::new(),
             "─".repeat(80),
-            " ↑↓ move   ←→ / space collapse·expand   x stop   l logs   / filter   q quit".into(),
+            " x Stop · l View logs".into(),
+            " ↑↓ move  ←→/space fold  / filter  q quit".into(),
         ];
         assert_eq!(lines, expected);
     }
@@ -616,7 +646,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('x')));
         let (lines, _) = screen(&app, Colors::Off, 80, 16);
         let site: String =
-            "   > ● site    running   http://localhost:4102  pid 9102  12m   borrowed by login-fix"
+            "   > ● running  site    http://localhost:4102  pid 9102  12m   borrowed by login-fix"
                 .chars()
                 .take(80)
                 .collect();
@@ -629,10 +659,8 @@ mod tests {
             lines[11],
             "         taba does not stop another scope's service."
         );
-        assert_eq!(
-            lines[15],
-            " Stop docs/site?   y yes · any other key cancels"
-        );
+        assert_eq!(lines[14], " Stop docs/site?");
+        assert_eq!(lines[15], " y yes · any other key cancels");
     }
 
     #[test]
@@ -662,7 +690,7 @@ mod tests {
         let mut app = demo();
         app.handle_key(key(KeyCode::Down)); // login-fix/api, selected
         let (lines, buf) = screen(&app, Colors::TrueColor, 80, 14);
-        assert!(lines[5].starts_with("   > ● api     running"));
+        assert!(lines[5].starts_with("   > ● running  api"));
         // Selected row: reverse video across the whole width, no colors.
         for x in 0..80 {
             let c = &buf[(x, 5)];
@@ -672,8 +700,8 @@ mod tests {
         // Unselected running row: green dot, default-colored word.
         assert_eq!(buf[(5, 6)].symbol(), "●");
         assert_eq!(buf[(5, 6)].fg, Color::Green);
-        assert_eq!(buf[(15, 6)].symbol(), "r");
-        assert_eq!(buf[(15, 6)].fg, Color::Reset);
+        assert_eq!(buf[(7, 6)].symbol(), "r");
+        assert_eq!(buf[(7, 6)].fg, Color::Reset);
         // Scope header: bold name in the default color, dim counts.
         assert_eq!(buf[(3, 7)].fg, Color::Reset);
         assert!(buf[(3, 7)].modifier.contains(Modifier::BOLD));
@@ -815,11 +843,79 @@ mod tests {
         assert_eq!(lines[9], " line 20");
         assert_eq!(
             lines[11],
-            " ↑↓ PgUp PgDn scroll   End follow   Esc back   q quit"
+            " Esc back   ↑↓ PgUp PgDn scroll   End follow   q quit"
         );
         app.handle_key(key(KeyCode::Up));
         let (lines, _) = screen(&app, Colors::Off, 60, 12);
         assert_eq!(lines[9], " line 19");
+    }
+
+    #[test]
+    fn long_names_keep_status_and_actions_visible_without_color() {
+        for width in [40, 80] {
+            let mut app = App::new(Some("s".into()));
+            let live = format!("active-{}", "a".repeat(90));
+            let old = format!("archive-{}", "b".repeat(90));
+            let mut retained = row("s", &old, "exited");
+            retained.pid = 12345;
+            retained.url = Some("http://localhost:4100".into());
+            let colors = Colors::from_env(|k| (k == "NO_COLOR").then(|| "1".into()));
+            app.set_rows(vec![row("s", &live, "running"), retained.clone()], 0);
+            let (lines, _) = screen(&app, colors, width, 14);
+            assert!(lines[4].contains("1 running · 1 exited"));
+            assert_eq!(lines[12], " x Stop scope");
+
+            app.handle_key(key(KeyCode::Down));
+            let (lines, _) = screen(&app, colors, width, 14);
+            assert!(lines[5].starts_with("   > ● running  active-"));
+            assert_eq!(lines[12], " x Stop · l View logs");
+
+            app.handle_key(key(KeyCode::Down));
+            let (lines, buf) = screen(&app, colors, width, 14);
+            assert!(lines[6].starts_with("   > ○ exited · record  archive-"));
+            assert_eq!(lines[12], " x Remove record · l View logs");
+            assert_eq!(buf[(5, 6)].fg, Color::Reset);
+            assert!(buf[(5, 6)].modifier.contains(Modifier::REVERSED));
+            let (tree, _) = tree_lines(&app, colors, width);
+            let retained_line = tree[2].to_string();
+            assert!(!retained_line.contains("12345"));
+            assert!(!retained_line.contains("localhost"));
+
+            app.handle_key(key(KeyCode::Char('x')));
+            let (lines, _) = screen(&app, colors, width, 14);
+            assert!(lines[11].starts_with(" Remove record s/archive-"));
+            assert_eq!(lines[12], " Also deletes saved log, if present.");
+            assert_eq!(lines[13], " y yes · any other key cancels");
+            app.handle_key(key(KeyCode::Esc));
+
+            app.handle_key(key(KeyCode::Up));
+            app.handle_key(key(KeyCode::Up));
+            app.set_rows(vec![retained], 0);
+            let (lines, _) = screen(&app, colors, width, 14);
+            assert!(lines[4].contains("1 exited"));
+            assert!(!lines.iter().any(|line| line.contains("x Stop")));
+        }
+    }
+
+    #[test]
+    fn log_feedback_distinguishes_empty_missing_and_unreadable() {
+        let mut app = demo();
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char('l')));
+        use std::io::ErrorKind;
+        for (error, message) in [
+            (None, " Log file is empty."),
+            (Some(ErrorKind::NotFound), " No log file found."),
+            (
+                Some(ErrorKind::PermissionDenied),
+                " Log unavailable: could not read file.",
+            ),
+        ] {
+            app.log.as_mut().unwrap().read_error = error;
+            let (lines, _) = screen(&app, Colors::Off, 40, 12);
+            assert_eq!(lines[5], message);
+            assert!(lines[11].starts_with(" Esc back"));
+        }
     }
 
     #[test]
@@ -835,9 +931,9 @@ mod tests {
             app.handle_key(key(KeyCode::Down));
         }
         let (lines, _) = screen(&app, Colors::Off, 70, 12);
-        // 12 rows: header 3, rule, 6 body lines, rule, footer.
-        assert!(lines[9].starts_with("   > ● svc24"), "{lines:#?}");
-        assert!(lines[4].starts_with("     ● svc19"), "{lines:#?}");
+        // 12 rows: header 3, rule, 5 body lines, rule, footer 2.
+        assert!(lines[8].starts_with("   > ● running  svc24"), "{lines:#?}");
+        assert!(lines[4].starts_with("     ● running  svc20"), "{lines:#?}");
     }
 
     #[test]
@@ -882,11 +978,13 @@ mod tests {
             ],
             now,
         );
-        // Unfold docs, then put the cursor on login-fix/api.
-        app.cursor = Some(Item::Scope("docs".into()));
-        app.handle_key(key(KeyCode::Right));
-        app.cursor = Some(Item::Service("login-fix".into(), "api".into()));
-        let (w, h) = (88u16, 13u16);
+        // Show the retained billing worker alongside live services.
+        for scope in ["billing", "docs"] {
+            app.cursor = Some(Item::Scope(scope.into()));
+            app.handle_key(key(KeyCode::Right));
+        }
+        app.cursor = Some(Item::Service("billing".into(), "worker".into()));
+        let (w, h) = (88u16, 16u16);
         let (_, buf) = screen(&app, Colors::TrueColor, w, h);
         let svg = to_svg(&buf, w, h, "taba — ui");
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/images/ui.svg");
