@@ -99,9 +99,19 @@ fn file_id(f: &File, _: &Metadata) -> io::Result<((u64, u64), u64)> {
     ))
 }
 
+struct Gate(File);
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        // A concurrent process spawn can briefly inherit a Unix file
+        // description before exec closes it. Release the lock now.
+        let _ = self.0.unlock();
+    }
+}
+
 // Separate from the state lock: log readers need not wait for unrelated
 // state changes. Rotation holds this only across publication and truncate.
-fn gate(root: &Path, shared: bool) -> io::Result<Option<File>> {
+fn gate(root: &Path, shared: bool) -> io::Result<Option<Gate>> {
     let path = root.join("log-rotation.lock");
     file_metadata(&path)?;
     let f = no_follow(&mut crate::state::private_file())
@@ -117,7 +127,7 @@ fn gate(root: &Path, shared: bool) -> io::Result<Option<File>> {
     } else {
         f.try_lock()
     } {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(Gate(f))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(e)) => Err(e),
     }
