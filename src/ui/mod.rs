@@ -200,17 +200,27 @@ fn event_loop(
 struct LogTail {
     path: PathBuf,
     reader: Option<crate::rotate::LogReader>,
+    /// The last poll restarted at the start of a new (rotated or truncated) file.
+    restarted: bool,
 }
 
 impl LogTail {
     fn new(path: PathBuf) -> LogTail {
-        LogTail { path, reader: None }
+        LogTail {
+            path,
+            reader: None,
+            restarted: false,
+        }
     }
 
     fn update(&mut self, root: &Path, log: &mut app::LogView) {
         match self.poll(root) {
             Ok(Some(bytes)) => {
                 log.read_error = None;
+                if self.restarted {
+                    // An unterminated line from the old file never continues in the new one.
+                    log.end_line();
+                }
                 if !bytes.is_empty() {
                     log.push(&bytes);
                 }
@@ -233,7 +243,11 @@ impl LogTail {
         }
         let reader = self.reader.as_mut().expect("log file was opened");
         let mut buf = Vec::new();
-        match reader.read(root, None, &mut buf)? {
+        let before = reader.pos;
+        let chunk = reader.read(root, None, &mut buf)?;
+        // `read` resets `pos` to 0 when the file was rotated or truncated.
+        self.restarted = reader.pos != before + buf.len() as u64;
+        match chunk {
             Chunk::Busy => Ok(None),
             Chunk::Read => Ok(Some(buf)),
             Chunk::Changed => unreachable!("following has no finite window"),
@@ -590,5 +604,48 @@ mod tests {
         assert!(t.poll(root).unwrap().unwrap().is_empty());
         std::fs::write(&path, "short\n").unwrap(); // truncated without rotation
         assert_eq!(t.poll(root).unwrap().unwrap(), b"short\n");
+    }
+
+    #[test]
+    fn log_tail_does_not_join_lines_across_rotation() {
+        let h = Home::new("tail-rotate");
+        let root = &h.dir;
+        let path = h.store.log_path("test", "x");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut t = LogTail::new(path.clone());
+        let mut log = app::LogView::default();
+        std::fs::write(&path, "old one\nold par").unwrap();
+        t.update(root, &mut log);
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"tial").unwrap(); // same generation: still one line
+        drop(f);
+        t.update(root, &mut log);
+        assert_eq!(log.all_lines(), ["old one", "old partial"]);
+        {
+            let _lock = h.store.lock().unwrap();
+            assert!(
+                crate::rotate::copy_truncate(
+                    root,
+                    &path,
+                    1,
+                    Instant::now() + Duration::from_secs(5)
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(
+            std::fs::read(crate::rotate::rotated(&path)).unwrap(),
+            b"old one\nold partial"
+        );
+        std::fs::write(&path, "new first\nnew second\n").unwrap();
+        t.update(root, &mut log);
+        assert_eq!(
+            log.all_lines(),
+            ["old one", "old partial", "new first", "new second"]
+        );
     }
 }

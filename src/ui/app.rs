@@ -188,6 +188,13 @@ impl LogView {
         }
     }
 
+    /// Ends an unterminated last line, e.g. when the file it came from is gone.
+    pub fn end_line(&mut self) {
+        if !self.partial.is_empty() {
+            self.push(b"\n");
+        }
+    }
+
     /// The lines to show, with the unterminated last one.
     pub fn all_lines(&self) -> Vec<String> {
         let mut v = self.lines.clone();
