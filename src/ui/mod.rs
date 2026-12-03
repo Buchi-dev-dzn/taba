@@ -21,9 +21,8 @@ use crate::scope::{self, Caller};
 use crate::state::Store;
 use app::{Action, App, Effect, Mode, Row};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use std::fs::File;
-use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -168,7 +167,7 @@ fn event_loop(
             tail = None;
         }
         if let (Some(t), Some(log)) = (tail.as_mut(), app.log.as_mut()) {
-            t.update(log);
+            t.update(store.root(), log);
         }
         if let Some((handle, rx, action)) = running.take() {
             match rx.try_recv() {
@@ -200,47 +199,45 @@ fn event_loop(
 /// first, then whatever is appended.
 struct LogTail {
     path: PathBuf,
-    file: Option<File>,
-    pos: u64,
+    reader: Option<crate::rotate::LogReader>,
 }
 
 impl LogTail {
     fn new(path: PathBuf) -> LogTail {
-        LogTail {
-            path,
-            file: None,
-            pos: 0,
-        }
+        LogTail { path, reader: None }
     }
 
-    fn update(&mut self, log: &mut app::LogView) {
-        match self.poll() {
-            Ok(bytes) => {
+    fn update(&mut self, root: &Path, log: &mut app::LogView) {
+        match self.poll(root) {
+            Ok(Some(bytes)) => {
                 log.read_error = None;
                 if !bytes.is_empty() {
                     log.push(&bytes);
                 }
             }
+            // Publication is transient; leave the view unchanged until the next poll.
+            Ok(None) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => log.read_error = Some(e.kind()),
         }
     }
 
-    /// New bytes since the last call. A missing log is retried on the next poll.
-    fn poll(&mut self) -> io::Result<Vec<u8>> {
-        if self.file.is_none() {
-            let f = File::open(&self.path)?;
-            self.pos = f.metadata()?.len().saturating_sub(LOG_START);
-            self.file = Some(f);
+    /// New bytes since the last call, or `None` while rotation is publishing.
+    /// A missing log is retried on the next poll.
+    fn poll(&mut self, root: &Path) -> io::Result<Option<Vec<u8>>> {
+        use crate::rotate::{Chunk, LogReader};
+        if self.reader.is_none() {
+            let mut reader = LogReader::open(root, &self.path)?;
+            reader.tail(root, Some(LOG_START), None)?;
+            self.reader = Some(reader);
         }
-        let f = self.file.as_mut().expect("log file was opened");
-        if f.metadata()?.len() < self.pos {
-            self.pos = 0; // truncated
-        }
+        let reader = self.reader.as_mut().expect("log file was opened");
         let mut buf = Vec::new();
-        f.seek(SeekFrom::Start(self.pos))?;
-        f.read_to_end(&mut buf)?;
-        self.pos += buf.len() as u64;
-        Ok(buf)
+        match reader.read(root, None, &mut buf)? {
+            Chunk::Busy => Ok(None),
+            Chunk::Read => Ok(Some(buf)),
+            Chunk::Changed => unreachable!("following has no finite window"),
+        }
     }
 }
 
@@ -425,7 +422,7 @@ mod tests {
         let Effect::OpenLog(path) = app.handle_key(key(KeyCode::Char('l'))) else {
             panic!("retained log did not open");
         };
-        LogTail::new(path.clone()).update(app.log.as_mut().unwrap());
+        LogTail::new(path.clone()).update(h.store.root(), app.log.as_mut().unwrap());
         assert_eq!(app.log.as_ref().unwrap().all_lines(), ["hello"]);
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.cursor, Some(svc("mine", "web")));
@@ -557,20 +554,21 @@ mod tests {
     #[test]
     fn log_tail_reads_and_follows() {
         let h = Home::new("tail");
-        let path = h.dir.join("x.log");
-        std::fs::create_dir_all(&h.dir).unwrap();
+        let root = &h.dir;
+        let path = h.store.log_path("test", "x");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut t = LogTail::new(path.clone());
         let mut log = app::LogView::default();
-        t.update(&mut log);
+        t.update(root, &mut log);
         assert_eq!(log.read_error, Some(io::ErrorKind::NotFound));
         std::fs::write(&path, "").unwrap();
-        t.update(&mut log);
+        t.update(root, &mut log);
         assert_eq!(log.read_error, None);
         assert!(log.all_lines().is_empty());
         std::fs::write(&path, "one\n").unwrap();
-        t.update(&mut log);
+        t.update(root, &mut log);
         assert_eq!(log.all_lines(), ["one"]);
-        assert!(t.poll().unwrap().is_empty());
+        assert!(t.poll(root).unwrap().unwrap().is_empty());
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -578,8 +576,19 @@ mod tests {
             .unwrap();
         f.write_all(b"two\n").unwrap();
         drop(f);
-        assert_eq!(t.poll().unwrap(), b"two\n");
-        std::fs::write(&path, "new\n").unwrap(); // truncated and rewritten
-        assert_eq!(t.poll().unwrap(), b"new\n");
+        t.update(root, &mut log);
+        assert_eq!(log.all_lines(), ["one", "two"]);
+        let _lock = h.store.lock().unwrap();
+        assert!(
+            crate::rotate::copy_truncate(root, &path, 1, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+        );
+        std::fs::write(&path, "a longer new log\n").unwrap();
+        t.update(root, &mut log);
+        assert_eq!(log.read_error, None);
+        assert_eq!(log.all_lines(), ["one", "two", "a longer new log"]);
+        assert!(t.poll(root).unwrap().unwrap().is_empty());
+        std::fs::write(&path, "short\n").unwrap(); // truncated without rotation
+        assert_eq!(t.poll(root).unwrap().unwrap(), b"short\n");
     }
 }

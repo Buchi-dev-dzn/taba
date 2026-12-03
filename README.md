@@ -300,6 +300,11 @@ limit can start the output mid-line. `bytes_total` reports the log's original
 size in bytes, and `truncated` is true whenever the line or byte limit omits
 earlier data. Use `--tail 0 -f` to follow only new output.
 
+When configured with `log_max_size`, a log larger than that cap is rotated:
+its contents move to `<name>.log.1`, replacing the previous one, and the log
+starts again from empty. Rotation is opt-in; `taba logs` reads the current
+file, while `.1` holds the output before it. See [Log rotation](#log-rotation).
+
 ![taba logs printing a service's log](docs/images/logs.svg)
 
 **Stop one service, or a whole task at once.** Services in other scopes keep
@@ -987,15 +992,17 @@ restarts the process.
 
 ```text
 $TABA_HOME (default ~/.taba)
-├── config.toml                    # optional: lease_ttl, claim_grace, gc_grace, log_retention, stop_timeout
+├── config.toml                    # optional: lease_ttl, claim_grace, gc_grace, log_retention, stop_timeout, log_max_size, events_max_size
 ├── services/<scope>/<name>.json   # command, directory, port, pid, pgid, start time, log path, instance
 ├── scopes/<scope>.json             # lease holder, TTL, keep marker and notices
 ├── claims/<scope>/<name>.json      # queued ownership claims
 ├── borrows/<borrow-id>.json        # shared and exclusive borrow records
-├── logs/<scope>/<name>.log        # stdout + stderr, appended across runs
+├── logs/<scope>/<name>.log        # stdout + stderr, appended across runs until log_max_size
+├── logs/<scope>/<name>.log.1      # the output before the last rotation
 ├── ops/<scope>/<name>.json        # in-flight stop or start of that service (operation lock)
 ├── inputs/<scope>/<name>.fifo     # input of an interactive service, read by its holder (macOS, Linux)
 ├── events.jsonl                   # append-only created, moved, cleanup, hook and audited override events
+├── events.jsonl.1                 # the events before the last rotation (events_max_size)
 ├── version                        # state schema version (2)
 ├── btime/                         # Linux boot-time cache and recovery copies
 ├── lock                           # serialises changes to the state
@@ -1019,12 +1026,70 @@ and `logs` never wait: when the lock is busy they skip the lease renewal.
 State written by taba 0.1 is read unchanged.
 
 `config.toml` is optional and local to `$TABA_HOME`; all values are quoted
-durations such as `"4h"` or `"30m"`. `lease_ttl` controls agent leases,
-`claim_grace` delays a hand-off to a claimant, `gc_grace` delays collection
-of unclaimed expired services, `log_retention` controls cleanup of retained
-logs, and `stop_timeout` is the cleanup grace period. Unknown keys warn but
-are ignored. A malformed or unreadable file returns `E_CONFIG` naming the
-key or path.
+strings: durations such as `"4h"` or `"30m"`, or sizes such as `"10MB"`.
+`lease_ttl` controls agent leases, `claim_grace` delays a hand-off to a
+claimant, `gc_grace` delays collection of unclaimed expired services,
+`log_retention` controls cleanup of retained logs, and `stop_timeout` is the
+cleanup grace period. `log_max_size` and `events_max_size` set rotation
+thresholds for service logs and `events.jsonl` (see below). Unknown keys warn but are ignored. A
+malformed or unreadable file returns `E_CONFIG` naming the key or path.
+
+```toml
+# $TABA_HOME/config.toml
+log_retention = "24h"     # keep a dropped service's logs this long (default)
+# Optional: enable one-generation rotation. Without these, logs keep growing.
+log_max_size = "10MiB"     # rotate a service log above this size
+events_max_size = "10MiB"  # rotate events.jsonl at this size
+```
+
+#### Log rotation
+
+Service log and event rotation are both off by default. Set `log_max_size`
+for service logs or `events_max_size` for `events.jsonl`; neither enables the
+other. Each keeps one rotated generation. Sizes take `B`, `KB`, `MB` or `GB`
+(1024-based; `KiB`, `MiB` and `GiB` mean the same), and `"none"` also disables
+rotation for that setting.
+
+- **When.** There is no daemon, so rotation happens inside taba commands:
+  `taba run` rotates a service's log before it starts the process, and the
+  cleanup inside `run`, `whoami` and `gc` can also rotate the logs of active
+  or exited services. Startup readiness checks defer cleanup rotation for
+  that service. `events.jsonl` is checked before each event is written.
+- **Work limits.** Service-log copies are limited to 64 MiB and check a
+  250 ms deadline between I/O operations. Cleanup shares that deadline
+  across its rotation pass, and examines at most 128 directory entries and
+  attempts two copies (explicit `gc`: 1024 entries and eight attempts).
+  This is a bounded scan, not a guarantee that every log will be visited.
+  Busy locks and slow storage can defer rotation to a later pass. These are
+  work budgets, not hard elapsed-time limits (a filesystem call can block)
+  or disk quotas.
+- **Oversized service logs.** `log_max_size` must be less than 64 MiB; choose
+  a lower threshold to leave room for growth between passes. A log already
+  larger than 64 MiB is left intact and won't rotate by waiting, even with
+  rotation enabled. To recover, stop the service and confirm it is no longer
+  writing. Move the oversized log to a separate private archive without
+  overwriting any existing archive, then restart the service so taba creates
+  a fresh log. The copy limit does not apply to `events_max_size`.
+- **How.** A running service writes to the log through the file descriptor
+  (macOS, Linux) or handle (Windows) it inherited, opened in append mode,
+  which taba cannot reopen inside it. Taba first stages a private copy
+  beside the log, publishes it as `<name>.log.1`, then truncates the live
+  file in place. A failure before publication leaves both logs unchanged.
+  Publication and truncation are separate filesystem operations, not a
+  crash-durable transaction: if truncation fails, the live file is not
+  cleared and the new archive may duplicate it. Writes after the final
+  copied byte and before truncation can be lost; the window can grow on
+  slow storage. This assumes an ordinary local filesystem and append-mode
+  writers; it is not coordination with outside programs modifying taba's
+  files. `events.jsonl` is not held open, so it is renamed instead.
+- **Readers.** `taba logs` shows the current generation, not `.1`. Follow
+  mode and the TUI resume at the start of the new generation even if it
+  has already regrown. They do not replay unread bytes from the archive.
+  If rotation interrupts a plain-text snapshot already streaming, it ends
+  that snapshot rather than mixing generations.
+- **Retention.** `.1` files are deleted with their logs: by `taba rm`, and
+  for dropped services after `log_retention` (by `taba gc`). `taba move`
+  moves them with the log.
 
 ## Platforms
 
@@ -1085,15 +1150,18 @@ taba is an early prototype:
   a wildcard bind. A server bound only to a non-loopback address may go
   unnoticed.
 - **Exited entries are replaced on re-run.** A new `run` with the same
-  scope/name overwrites the record of an exited service. The log is appended.
+  scope/name overwrites the record of an exited service. The log is appended
+  (and rotated once it passes `log_max_size`).
 - **Some children are not tracked.** Children that move into a different
   process group or session (Windows: break away from the job) are not
   tracked, and `stop` won't reach them.
+- **Log rotation is opt-in and best effort.** It is not a disk quota, and
+  concurrent append can lose output during copy-and-truncate. See the
+  [work limits and filesystem assumptions](#log-rotation).
 - **Interactive services: macOS and Linux only.** No ConPTY on Windows yet
   ([#79](https://github.com/Buchi-dev-dzn/taba/issues/79)). Logs keep the
   service's output as written; taba does not strip colors or `\r` progress
   lines.
-- **No log rotation.** Logs grow across runs until you `taba rm` the service.
 - **Ownership is a convention, not security.** `--scope`, `$TABA_SCOPE` and
   `$TABA_AGENT` are claims, not credentials. Leases prevent accidental
   concurrent mutation by cooperating agents: a live holder produces
@@ -1111,7 +1179,6 @@ taba is an early prototype:
 ## Roadmap
 
 - Real-session validation of optional agent hooks; see the [release notes](docs/releases/v0.2.0.md).
-- Log rotation
 - Better port detection (non-loopback binds)
 
 See [docs/design-v0.2.md](docs/design-v0.2.md) for the current design and

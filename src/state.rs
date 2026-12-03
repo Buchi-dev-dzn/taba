@@ -5,9 +5,12 @@
 //! ```text
 //! services/<scope>/<name>.json   service records (v0.1 fields + optional v0.2 fields)
 //! logs/<scope>/<name>.log         service output
+//! logs/<scope>/<name>.log.1       its previous generation, if rotation is enabled
 //! ops/<scope>/<name>.json         in-flight mutation of one service (operation lock)
 //! inputs/<scope>/<name>.fifo      input of a service started with `run --interactive` (Unix)
 //! events.jsonl                    append-only audit log
+//! events.jsonl.1                  its previous generation (`events_max_size`)
+//! log-rotation.lock               coordinates log publication with readers
 //! env.key                         random key for `env_hash` (see `env_fingerprint`)
 //! version                         state schema version
 //! lock                            global lock (flock / LockFileEx)
@@ -577,13 +580,17 @@ impl Store {
     }
 
     /// Appends one event to `events.jsonl` as a single line written with one
-    /// `write`. Call under the global lock.
+    /// `write`. Call under the global lock. A file that reached
+    /// `events_max_size` is first renamed to `events.jsonl.1` (best effort:
+    /// a failed rotation still appends).
     pub fn append_event(&self, event: &serde_json::Value) -> io::Result<()> {
         let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
-        let mut f = private_file()
-            .append(true)
-            .open(self.root.join("events.jsonl"))?;
+        let path = self.root.join("events.jsonl");
+        if let Some(max) = crate::config::events_max_size(&self.root) {
+            let _ = crate::rotate::rename_if_over(&path, max);
+        }
+        let mut f = private_file().append(true).open(&path)?;
         f.write_all(&line)
     }
 
@@ -720,14 +727,19 @@ impl Store {
     }
 
     /// Moves the record (rewritten as `svc`, already renamed) and the log of
-    /// `from_scope/name` to `svc.scope/name`. The running process keeps its
-    /// open log file, so logging continues in the renamed file.
+    /// `from_scope/name` (with its rotated `.1` file) to `svc.scope/name`.
+    /// The running process keeps its open log file, so logging continues in
+    /// the renamed file.
     pub fn move_service(&self, from_scope: &str, svc: &Service) -> io::Result<()> {
         let old_log = self.log_path(from_scope, &svc.name);
         let new_log = self.log_path(&svc.scope, &svc.name);
         create_private_dir_all(new_log.parent().expect("log has parent"))?;
         if old_log.exists() {
             fs::rename(&old_log, &new_log)?;
+        }
+        let old_rotated = crate::rotate::rotated(&old_log);
+        if old_rotated.exists() {
+            fs::rename(&old_rotated, crate::rotate::rotated(&new_log))?;
         }
         self.put(svc)?;
         remove_file_and_empty_parent(&self.record_path(from_scope, &svc.name))?;
@@ -757,8 +769,82 @@ impl Store {
     }
 
     /// Logs without a service record (of dropped services), with their
-    /// scope directory.
+    /// scope directory; rotated `<name>.log.1` files are listed on their own.
     pub fn orphan_logs(&self) -> io::Result<Vec<PathBuf>> {
+        Ok(self
+            .scan_logs()?
+            .into_iter()
+            .filter(|(_, r)| !r)
+            .map(|(p, _)| p)
+            .collect())
+    }
+
+    /// A bounded sample of service log names. Count both scope and file
+    /// entries, including skipped entries. The caller rechecks records
+    /// and operations under the state lock before changing any log.
+    pub fn rotation_candidates(
+        &self,
+        mut remaining: usize,
+        deadline: std::time::Instant,
+    ) -> Vec<(String, String)> {
+        fn next<T>(
+            iter: &mut impl Iterator<Item = T>,
+            remaining: &mut usize,
+            deadline: std::time::Instant,
+        ) -> Option<T> {
+            if *remaining == 0 || std::time::Instant::now() >= deadline {
+                return None;
+            }
+            let entry = iter.next()?;
+            *remaining -= 1;
+            Some(entry)
+        }
+
+        let mut candidates = Vec::new();
+        let logs = self.root.join("logs");
+        if !logs
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && crate::rotate::ordinary(&m))
+        {
+            return candidates;
+        }
+        let Ok(mut scopes) = fs::read_dir(logs) else {
+            return candidates;
+        };
+        while let Some(scope) = next(&mut scopes, &mut remaining, deadline) {
+            let Ok(scope) = scope else { continue };
+            let Ok(id) = scope.file_name().into_string() else {
+                continue;
+            };
+            if validate_ident("scope", &id).is_err()
+                || !scope
+                    .path()
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && crate::rotate::ordinary(&m))
+            {
+                continue;
+            }
+            let Ok(mut files) = fs::read_dir(scope.path()) else {
+                continue;
+            };
+            while let Some(file) = next(&mut files, &mut remaining, deadline) {
+                let Ok(file) = file else { continue };
+                let Ok(basename) = file.file_name().into_string() else {
+                    continue;
+                };
+                if let Some(name) = basename.strip_suffix(".log")
+                    && validate_ident("name", name).is_ok()
+                {
+                    candidates.push((id.clone(), name.to_owned()));
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Every `<name>.log` and `<name>.log.1` under `logs/`, with whether
+    /// the service record still exists.
+    fn scan_logs(&self) -> io::Result<Vec<(PathBuf, bool)>> {
         let mut out = Vec::new();
         let Ok(scopes) = fs::read_dir(self.root.join("logs")) else {
             return Ok(out);
@@ -773,13 +859,12 @@ impl Store {
                 let Some(name) = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_suffix(".log"))
+                    .and_then(|n| n.strip_suffix(".log.1").or_else(|| n.strip_suffix(".log")))
                 else {
                     continue;
                 };
-                if !self.record_path(&scope, name).exists() {
-                    out.push(path);
-                }
+                let has_record = self.record_path(&scope, name).exists();
+                out.push((path, has_record));
             }
         }
         Ok(out)
@@ -817,9 +902,11 @@ impl Store {
     pub fn remove(&self, scope: &str, name: &str) -> io::Result<()> {
         validate_ident("scope", scope).map_err(io::Error::other)?;
         validate_ident("name", name).map_err(io::Error::other)?;
+        let log = self.log_path(scope, name);
         for path in [
             self.record_path(scope, name),
-            self.log_path(scope, name),
+            crate::rotate::rotated(&log),
+            log,
             self.op_path(scope, name),
             self.claims_path(scope, name),
             self.input_path(scope, name),
