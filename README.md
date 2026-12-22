@@ -327,6 +327,28 @@ taba stop billing/web --force --reason "stuck since lunch"
 
 ![taba stop --scope billing stops two services and leaves login-fix running](docs/images/stop-scope.svg)
 
+**Restart a service with the settings it was started with.** `restart` stops
+the service and starts its recorded command again, in the same directory,
+with the same port request and ready check, as one operation. With
+`--port auto` the URL stays the same when the old port is free again, so
+nothing else needs a new URL; the instance changes. It follows `stop`'s
+rules: only the owner (or the holder of an exclusive borrow) restarts a
+service, other scopes' shared borrows refuse it with `E_BORROWED`, and
+`--force --reason` overrides and is recorded. A second `restart` or `stop`
+while one is in flight gets `E_BUSY`.
+
+```sh
+taba restart web              # stop, then start the same command again
+taba restart web --wait=60    # wait up to 60 s for the new instance
+taba restart api --env API_TOKEN="$API_TOKEN"   # started with --env: give the values again
+```
+
+taba never stores `--env` values, so a service that was started with some
+needs all of them again, with the same or new values; otherwise `restart`
+fails with `E_ENV_REQUIRED`, names the variables, and leaves the service
+running. A service from `taba.toml` takes them from the file, as long as its
+`env` there has not changed since the start.
+
 **Clean up when the task is done.** Stopped services stay in `ps` so you can
 still read their logs. `rm` deletes their records and logs, and refuses
 services that are still running:
@@ -763,6 +785,7 @@ that. Measurements against Docker are in [docs/benchmarks.md](docs/benchmarks.md
 | `taba stop --scope S` | Stop every service in scope `S`. |
 | `taba stop ... --timeout SECS` | Seconds to wait between SIGTERM and SIGKILL (Windows: Ctrl+Break and job termination; default 5). |
 | `taba stop ... --force --reason TEXT` | Stop a service of another scope; recorded in `events.jsonl`. |
+| `taba restart S/N [--env KEY=VALUE]... [--wait[=SECS]] [--ready CHECK] [--timeout SECS] [--json]` (or `N` in your scope) | Stop a service of your own scope and start it again with its recorded command, directory, port request and `--wait`/`--ready`. The port stays when it is free again; the instance changes and shared borrows become dangling. Same refusals as `stop`; `--force --reason TEXT` for another scope's service, recorded as `force_restart`. |
 | `taba rm S/N` (or `N` in your scope) | Delete a stopped service's record and log. Refuses a running service, and another scope's service without `--force --reason`. |
 | `taba rm --scope S` | Delete the records and logs of every stopped service in scope `S`; running ones are kept and reported. |
 | `taba renew [--scope S] [--ttl DURATION] [--json]` | Renew the caller's scope lease. |
@@ -782,8 +805,8 @@ that. Measurements against Docker are in [docs/benchmarks.md](docs/benchmarks.md
 | `taba update [--json]` | Check, then replace an eligible official standalone Linux or macOS install. Otherwise, report the manual upgrade path. See [Updating](#updating). |
 
 `--ready` is `tcp` (default when there is a port), `http:PATH` or
-`log:REGEX`, and needs `--wait`. `--agent NAME` on `run`, `stop`, `rm`,
-`whoami`, `send`, `attach`, `reload` and `signal` overrides `$TABA_AGENT`;
+`log:REGEX`, and needs `--wait`. `--agent NAME` on `run`, `restart`, `stop`,
+`rm`, `whoami`, `send`, `attach`, `reload` and `signal` overrides `$TABA_AGENT`;
 `send`, `attach`, `reload` and `signal` take `--force --reason` like `stop`. Run `taba <command> --help` to see all
 flags.
 
@@ -810,14 +833,15 @@ single quotes). The exit status follows the code:
 | Code | Exit | Meaning |
 | --- | --- | --- |
 | `E_USAGE`, `E_INVALID_IDENT`, `E_FORCE_NEEDS_REASON` | 2 | Bad flags or names (an argument error names the flag in `details.arguments` and points `next` at that command's `--help`); `--force` without `--reason`. |
+| `E_ENV_REQUIRED` | 2 | `restart` of a service started with `--env`, whose values taba does not store. Nothing was stopped; give every variable in `details.env` again with `--env`. |
 | `E_NO_SCOPE` | 2 | No `--scope`, no `$TABA_SCOPE`, and not inside a git worktree. |
 | `E_NOT_OWNER` | 3 | The service belongs to another scope. Use it read-only, borrow it, or coordinate with its owner. |
 | `E_SCOPE_HELD` | 3 | Another agent identity has a live lease on the scope. Wait for the normal hand-off or ask the coordinator; do not impersonate the holder. |
 | `E_LEASE_LIVE` | 3 | `move --take` found a live holder. Wait for expiry or a planned hand-off. |
-| `E_BORROWED` | 3 | The owner tried to stop or replace a service with live borrowers. Coordinate release or disown it to a claimant. |
+| `E_BORROWED` | 3 | The owner tried to stop, restart or replace a service with live borrowers. Coordinate release or disown it to a claimant. |
 | `E_LOCKED` | 3 | Another scope has an exclusive maintenance borrow. Retry later or use `--wait-lock` for a legitimate maintenance operation. |
 | `E_NO_CLAIMANT` | 3 | `disown` found no eligible claimant. Arrange a claim before disowning. |
-| `E_BUSY` | 3 | Another `stop` or starting `run` of that service is in progress, or another taba process held the state lock for the whole lock timeout (`details.holder_pid` when recorded). |
+| `E_BUSY` | 3 | Another `stop`, `restart` or starting `run` of that service is in progress, or another taba process held the state lock for the whole lock timeout (`details.holder_pid` when recorded). |
 | `E_CONFLICT` | 3 | Same name already running with a different command, directory, port or interactive mode. |
 | `E_NO_INPUT` | 3 | `send` or `attach` to a service that is not interactive (or whose input holder is gone). Restart it with `--interactive`. |
 | `E_NO_RELOAD` | 3 | No supported reload method for this service (including Flutter on macOS, an unverified Flutter signal target, or Vite preview). If the service accepts input, send its manual reload key; Flutter uses `r` (hot reload) and `R` (hot restart). |

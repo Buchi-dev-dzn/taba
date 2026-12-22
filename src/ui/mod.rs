@@ -347,6 +347,7 @@ mod tests {
                     stop_requested_at: None,
                     env_keys: Vec::new(),
                     env_hash: None,
+                    wait_request: None,
                     discovered_ports: Vec::new(),
                     input: None,
                     dev_kind: None,

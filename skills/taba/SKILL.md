@@ -24,6 +24,7 @@ taba ps [--scope S] [--running] [--json]
 taba ps --all [--json]
 taba ps --watch --json [--scope S] [--running] [--interval DURATION]
 taba logs S/N | N [--tail N] [-f] [--json]
+taba restart S/N | N [--env KEY=VALUE]... [--wait[=SECS]] [--ready CHECK] [--timeout SECS] [--json]
 taba stop S/N | N | --scope S [--timeout SECS] [--json]
 taba rm S/N | N | --scope S [--json]
 taba renew [--scope S] [--ttl DURATION] [--json]
@@ -140,7 +141,7 @@ expiry when the human needs them.
 | `E_SCOPE_HELD` | Another agent has a live lease on the scope. | Wait for its lease to end or ask the coordinator; do not impersonate it. |
 | `E_LEASE_LIVE` | `move --take` found a live holder. | Wait for the normal hand-off, or ask the coordinator. |
 | `E_NOT_OWNER` | The service belongs to another scope. | Use its URL read-only, borrow it, or ask the coordinator. |
-| `E_BORROWED` | The owner tried to stop or replace a service with live borrowers. | Leave it running, coordinate its hand-off with `disown`, or wait for borrowers to release. |
+| `E_BORROWED` | The owner tried to stop, restart or replace a service with live borrowers. | Leave it running, coordinate its hand-off with `disown`, or wait for borrowers to release. |
 | `E_LOCKED` | Another scope has an exclusive maintenance borrow. | Retry later or use the documented `--wait-lock` when appropriate. |
 | `E_DANGLING` | A borrow no longer refers to its recorded live instance. | Borrow the service again; do not trust the stale URL. |
 | `E_NO_CLAIMANT` | `disown` found no eligible claimant. | Keep the service, or arrange for a successor to `claim` it first. |
@@ -157,6 +158,7 @@ expiry when the human needs them.
 | `E_NO_INPUT`, `E_NO_RELOAD`, `E_NOT_RUNNING`, `E_INPUT_BLOCKED` | `send` / `reload` could not reach the service. | See "Hot reload (Flutter, Vite)". |
 | `E_UNSUPPORTED` | Not available on this platform (interactive services on Windows). | Run it without `-i`; restart the service instead of reloading. |
 | `E_SIGNAL_FAILED` | taba could not signal a verified service. | Inspect the result and ask the human; do not use raw kill commands. |
+| `E_ENV_REQUIRED` | `restart` needs the `--env` values again; the service still runs. | Repeat every variable in `error.details.env` with `--env`; ask the human for unknown values. |
 | `E_FORCE_NEEDS_REASON` | A protected action needs an audited reason. | Do not bypass the guard; ask the human or coordinator for direction. |
 | `E_UPDATE_FAILED` | An update check or verification failed. | Keep using the current binary and ask the human if an update is required. |
 
@@ -232,6 +234,28 @@ maintenance use `taba borrow --mut S/N -- COMMAND`; the command receives
 means another exclusive borrower is active. A live borrow prevents an owner
 from stopping or replacing the instance (`E_BORROWED`); coordinate a normal
 release or hand-off rather than bypassing that protection.
+
+## Restarting
+
+To pick up a config change in a server that does not hot-reload, restart it
+instead of `stop` plus retyping the `run` line:
+
+```sh
+taba restart web --json
+```
+
+It reruns the recorded command in the recorded directory with the same port
+request and the same `--wait`/`--ready` (override with `--wait[=SECS]` and
+`--ready`). The URL stays when the port is free again (`W_PORT_CHANGED`
+otherwise); the `instance` is new, so other scopes' borrows of the old one
+check as `E_DANGLING`. The rules are `stop`'s: only your own scope's
+services, or one you hold `borrow --mut` on; `E_BORROWED` while another
+scope borrows it; `E_BUSY` if a stop or restart is already in flight (retry,
+do not start a second one). `E_ENV_REQUIRED` means it was started with
+`--env`, whose values taba does not store: nothing was stopped; repeat every
+variable in `error.details.env` with `--env KEY=VALUE`, and ask the human for
+values you do not have. Never use `--force` to restart another scope's
+service.
 
 ## Stopping and cleaning up
 

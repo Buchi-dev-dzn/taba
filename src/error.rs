@@ -194,7 +194,11 @@ pub fn skipped_warnings() -> Vec<Warning> {
 
 pub fn exit_code(code: &str) -> u8 {
     match code {
-        "E_USAGE" | "E_NO_SCOPE" | "E_INVALID_IDENT" | "E_FORCE_NEEDS_REASON" => 2,
+        "E_USAGE"
+        | "E_NO_SCOPE"
+        | "E_INVALID_IDENT"
+        | "E_FORCE_NEEDS_REASON"
+        | "E_ENV_REQUIRED" => 2,
         "E_NOT_OWNER" | "E_SCOPE_HELD" | "E_LEASE_LIVE" | "E_LOCKED" | "E_BUSY" | "E_BORROWED"
         | "E_NO_CLAIMANT" | "E_CONFLICT" | "E_STILL_RUNNING" | "E_NO_INPUT" | "E_NOT_RUNNING"
         | "E_NO_RELOAD" => 3,

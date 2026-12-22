@@ -330,11 +330,7 @@ pub fn parse_env_args(args: &[String]) -> Result<Vec<(String, String)>> {
 
 /// The text form of a ready check, as `--ready` and taba.toml take it.
 pub fn ready_text(r: &ReadySpec) -> String {
-    match r {
-        ReadySpec::Tcp => "tcp".into(),
-        ReadySpec::Http(p) => format!("http:{p}"),
-        ReadySpec::Log(re) => format!("log:{}", re.as_str()),
-    }
+    r.request()
 }
 
 /// What `run --save` asks to write. `wait`, `ready`, `service_ttl` and

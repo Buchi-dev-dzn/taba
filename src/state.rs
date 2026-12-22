@@ -154,7 +154,13 @@ pub struct Service {
     /// without storing it. `None` when no variables were set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_hash: Option<String>,
-    /// TCP ports discovered for the short `run` form.
+    /// The `--wait` and `--ready` this instance was started with, so that
+    /// `restart` waits the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_request: Option<WaitRequest>,
+    /// TCP ports the service's processes were found listening on when `run`
+    /// reported it (ascending). The URL falls back to the first one when the
+    /// service has no `--port`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovered_ports: Vec<u16>,
     /// `run --interactive` (Unix): the input FIFO and the holder process that
@@ -180,6 +186,17 @@ pub struct Input {
     /// cannot prove this identity and must be restarted before taking input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fifo_identity: Option<(u64, u64)>,
+}
+
+/// `run --wait[=SECS] [--ready SPEC]` as given.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaitRequest {
+    /// The `--wait` timeout in milliseconds.
+    pub ms: u64,
+    /// `--ready` as given (`tcp`, `http:PATH`, `log:REGEX`), or `port`
+    /// for the short form's discovered-listener wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
