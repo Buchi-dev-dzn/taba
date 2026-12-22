@@ -606,8 +606,8 @@ So a lease is **expired** when any of these is true:
 Renewal: `run`, `stop`, `rm`, `borrow`, `renew` and `whoami` by the holder
 renew the lease. `ps` and `logs` renew too, but only when the lease is more
 than 60 s old, so read-heavy agents don't write on every call. A `human`
-holder has no pid and, by default, TTL `none`, so its lease ends only with
-`lease end` (or an explicit TTL).
+holder has no pid, so its lease ends with `lease end` or its TTL (4 h by
+default since #27; it was `none`, which locked agents out for good).
 
 An expired lease is not dropped at once. For `claim_grace` (default
 2 min) only a successor in the same scope can take it over (decision 8):
@@ -626,7 +626,7 @@ The lease TTL is user-configurable; 4 h is only the built-in default
 | 1 | `--ttl DURATION` on `run` (or `renew --ttl`) | `--ttl 8h` | `flag` |
 | 2 | `$TABA_TTL` | `TABA_TTL=1h` | `env` |
 | 3 | `$TABA_HOME/config.toml`, key `lease_ttl` | `lease_ttl = "4h"` | `config` |
-| 4 | built-in default | 4 h for agents, `none` for `human` | `default` |
+| 4 | built-in default | 4 h | `default` |
 
 `DURATION` is an integer with a unit (`90s`, `30m`, `4h`, `2d`) or `none`
 (no expiry by time; the lease still ends when the holder's process is gone
@@ -2018,8 +2018,8 @@ holds the other way round for taba inside WSL in mirrored mode.
 5. TTL precedence: with `lease_ttl = "1h"` in `config.toml`, `whoami --json`
    shows `ttl: "1h", ttl_source: "config"`; with `TABA_TTL=2h` also set,
    `2h` / `env`; with `run --ttl 30m` as well, `30m` / `flag`. With no
-   config file and no `TABA_TTL`, an agent gets `4h` / `default` and a
-   `human` gets `none` / `default`. `ps --json` shows the same `lease`
+   config file and no `TABA_TTL`, agents and
+   `human` get `4h` / `default`. `ps --json` shows the same `lease`
    fields.
 6. `--ttl none`: `expires_at` is `null`, and the service survives
    `gc` long after any TTL would have passed, until the holder's pid is
@@ -2194,8 +2194,8 @@ are kept so that "decision N" references above stay valid.
 2. **Lease TTL is user-configurable, and a database shared by several
    worktrees is borrowed, not given its own scope.**
    - TTL precedence: `--ttl` on `run` (or `renew`) > `$TABA_TTL` >
-     `$TABA_HOME/config.toml` (`lease_ttl`) > built-in default (4 h for
-     agents, `none` for `human`). `none` means no expiry by time. The
+     `$TABA_HOME/config.toml` (`lease_ttl`) > built-in default (4 h;
+     originally `none` for `human`, changed in #27). `none` means no expiry by time. The
      config file is optional and also holds `claim_grace` (default 2 min,
      decision 8), `gc_grace` (default 10 min) and `log_retention`
      (default 24 h); taba works with zero

@@ -584,7 +584,7 @@ taba is meant for AI coding agents as much as for people:
   `orca:<session-id>`) and, where available, set `TABA_AGENT_PID` to the
   long-lived agent process PID. Claude Code's optional hooks set its
   identity. Without `TABA_AGENT`, callers are all `human`, sharing one
-  identity and its non-expiring default lease. Identity coordinates
+  identity and one lease. Identity coordinates
   cooperative agents; it is not a credential.
 - **Errors are machine-readable.** With `--json` (or `TABA_OUTPUT=json`),
   every command prints one JSON document on stdout for success and failure,
@@ -940,9 +940,15 @@ If the holder exits, ends its lease, or passes its TTL, the next caller in
 that scope can take over without restarting services. These identifiers
 prevent accidents; they are not credentials.
 
-- `taba renew [--ttl DURATION]` renews the lease. The default is `4h` for
-  agents and `none` for humans; `--ttl`, `TABA_TTL`, and `lease_ttl` in
-  `$TABA_HOME/config.toml` override the default in that order.
+- `taba renew [--ttl DURATION]` renews the lease. The default is `4h`, for
+  agents and people alike; `--ttl`, `TABA_TTL`, and `lease_ttl` in
+  `$TABA_HOME/config.toml` override the default in that order. Up to v0.2.7
+  a person's lease had no end and kept agents out of the worktree for good.
+- **Servers you start yourself** also expire: once you have not used taba in
+  that worktree for the TTL plus `gc_grace` (10 min), a taba command
+  elsewhere may stop them. To prevent that, run `taba keep` in the worktree, or set
+  `lease_ttl = "none"` in `config.toml` (for all leases without `--ttl`).
+  To let an agent take over now, run `taba lease end`; it stops nothing.
 - `taba lease end` marks the caller's leases expired without stopping anything.
 - `taba claim S/N` queues for another scope's service; `--cancel` withdraws
   the claim. `taba disown S/N` hands it to the first eligible claimant now.

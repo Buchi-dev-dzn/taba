@@ -239,17 +239,15 @@ pub fn agent_pid_from_env() -> Option<(i32, u64)> {
 pub fn scope_held(scope: &str, rec: &ScopeRecord, now: u64) -> TabaError {
     let h = &rec.holder;
     let pid = h.pid.map(|p| format!(", pid {p}")).unwrap_or_default();
-    let until = rec
-        .lease
-        .expires_at
-        .clone()
-        .unwrap_or_else(|| "no expiry by time".into());
+    let until = rec.lease.expires_at.as_deref().unwrap_or("never by time");
     TabaError::new(
         "E_SCOPE_HELD",
         format!(
             "scope {scope} is held by {}{pid} under a live lease (renewed {}, expires {until}); \
-             it passes to you automatically when the holder's process ends",
-            h.agent, rec.lease.renewed_at
+             it passes to you automatically when {}",
+            h.agent,
+            rec.lease.renewed_at,
+            lease_ends_when(scope, rec)
         ),
     )
     .details(json!({
@@ -260,10 +258,32 @@ pub fn scope_held(scope: &str, rec: &ScopeRecord, now: u64) -> TabaError {
         "expires_at": rec.lease.expires_at,
         "lease": rec.lease_json(now),
     }))
-    .next(Next::just(
-        "wait: the scope passes to you automatically once the holder's process ends",
-    ))
+    .next(wait_for_lease(scope, rec))
     .next(Next::just("ask the coordinator or the human"))
+}
+
+/// What ends the live lease of `rec`: only what applies to this holder.
+fn lease_ends_when(scope: &str, rec: &ScopeRecord) -> String {
+    let mut ways = Vec::new();
+    if rec.holder.pid.is_some() {
+        ways.push("the holder's process ends".to_string());
+    }
+    if let Some(at) = &rec.lease.expires_at {
+        ways.push(format!("the lease expires at {at} (if not renewed)"));
+    }
+    ways.push(format!(
+        "{} runs `taba lease end --scope {scope}`, which stops nothing",
+        rec.holder.agent
+    ));
+    ways.join(", or ")
+}
+
+/// The next step for a caller that finds the scope held by someone else.
+pub fn wait_for_lease(scope: &str, rec: &ScopeRecord) -> Next {
+    Next::just(&format!(
+        "wait: the scope passes to you automatically when {}",
+        lease_ends_when(scope, rec)
+    ))
 }
 
 fn new_record(
@@ -273,7 +293,7 @@ fn new_record(
     ttl_flag: Option<Ttl>,
     now: u64,
 ) -> Result<ScopeRecord> {
-    let (ttl, source) = cfg.resolve_ttl(ttl_flag, caller.is_human())?;
+    let (ttl, source) = cfg.resolve_ttl(ttl_flag)?;
     let mut rec = ScopeRecord {
         scope: scope.to_string(),
         source: caller.source.map(|s| s.as_str().to_string()),
@@ -337,6 +357,12 @@ pub fn touch(
         if access != Access::Peek || (stale && state.is_live()) {
             if let Some(t) = ttl_flag {
                 rec.set_ttl(t, TtlSource::Flag);
+            } else if rec.lease.ttl_secs.is_none()
+                && rec.lease.ttl_source == TtlSource::Default.as_str()
+            {
+                // Up to v0.2.7 a person's default lease had no end.
+                let (ttl, source) = cfg.resolve_ttl(None)?;
+                rec.set_ttl(ttl, source);
             }
             if caller.agent_pid.is_some() {
                 rec.holder = Holder::of(caller);
@@ -349,7 +375,7 @@ pub fn touch(
             out.takeover_available = true;
         } else {
             let from = rec.holder.agent.clone();
-            let (ttl, source) = cfg.resolve_ttl(ttl_flag, caller.is_human())?;
+            let (ttl, source) = cfg.resolve_ttl(ttl_flag)?;
             rec.holder = Holder::of(caller);
             rec.set_ttl(ttl, source);
             rec.renew(now);
@@ -469,8 +495,8 @@ fn queue_notice(store: &Store, scope: &str, notice: Notice) -> Result<()> {
 
 /// The lease as `whoami` shows it when there is no record yet: what a new
 /// lease would get.
-pub fn prospective_lease(cfg: &Config, caller: &Caller) -> Result<Value> {
-    let (ttl, source) = cfg.resolve_ttl(None, caller.is_human())?;
+pub fn prospective_lease(cfg: &Config) -> Result<Value> {
+    let (ttl, source) = cfg.resolve_ttl(None)?;
     Ok(json!({
         "state": "none",
         "ttl": ttl.display(),

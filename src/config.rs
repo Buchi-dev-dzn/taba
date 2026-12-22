@@ -135,7 +135,7 @@ impl TtlSource {
 }
 
 /// Built-in defaults (decision 2 and 8).
-pub const DEFAULT_AGENT_TTL: u64 = 4 * 3_600;
+pub const DEFAULT_TTL: u64 = 4 * 3_600;
 pub const DEFAULT_CLAIM_GRACE: u64 = 2 * 60;
 pub const DEFAULT_GC_GRACE: u64 = 10 * 60;
 pub const DEFAULT_LOG_RETENTION: u64 = 24 * 3_600;
@@ -245,8 +245,9 @@ impl Config {
     }
 
     /// The effective lease TTL for a new or taken-over lease: `--ttl` >
-    /// `$TABA_TTL` > `lease_ttl` > 4 h for agents, `none` for `human`.
-    pub fn resolve_ttl(&self, flag: Option<Ttl>, human: bool) -> Result<(Ttl, TtlSource)> {
+    /// `$TABA_TTL` > `lease_ttl` > 4 h, for agents and people alike:
+    /// a lease without an end would lock everyone else out of the scope.
+    pub fn resolve_ttl(&self, flag: Option<Ttl>) -> Result<(Ttl, TtlSource)> {
         if let Some(t) = flag {
             return Ok((t, TtlSource::Flag));
         }
@@ -263,12 +264,7 @@ impl Config {
         if let Some(t) = self.lease_ttl {
             return Ok((t, TtlSource::Config));
         }
-        let t = if human {
-            Ttl::None
-        } else {
-            Ttl::Secs(DEFAULT_AGENT_TTL)
-        };
-        Ok((t, TtlSource::Default))
+        Ok((Ttl::Secs(DEFAULT_TTL), TtlSource::Default))
     }
 }
 

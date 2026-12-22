@@ -1434,7 +1434,7 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
 
     let store = Store::open()?;
     let cfg = config::Config::load(store.root())?;
-    cfg.resolve_ttl(a.ttl, caller.is_human())?;
+    cfg.resolve_ttl(a.ttl)?;
     gc::collect(&store, &cfg, false, 5, Some(&scope))?;
     let lock = store.lock()?;
     store.mark_version()?;
@@ -2182,7 +2182,7 @@ fn cmd_whoami(scope: Option<String>, agent: Option<String>) -> Result<Output> {
     let caller = scope::resolve(scope, agent)?;
     let store = Store::open()?;
     let cfg = config::Config::load(store.root())?;
-    let prospective = lease::prospective_lease(&cfg, &caller)?;
+    let prospective = lease::prospective_lease(&cfg)?;
     gc::collect(&store, &cfg, false, 5, caller.scope.as_deref())?;
     let touched = if let Some(s) = &caller.scope {
         let _lock = store.lock()?;
@@ -2209,7 +2209,13 @@ fn cmd_whoami(scope: Option<String>, agent: Option<String>) -> Result<Output> {
         "you_hold_scope": touched.you_hold,
         "lease": caller.scope.as_ref().map(|_| rec.map_or(prospective, |r| r.lease_json(util::now_secs()))),
         "takeover": touched.takeover,
-        "next": if rec.is_some() && !touched.you_hold { vec![Next::just("wait for the live lease to end, or ask the coordinator or human").to_json()] } else { Vec::new() },
+        "next": match (rec, &caller.scope) {
+            (Some(r), Some(s)) if !touched.you_hold => vec![
+                lease::wait_for_lease(s, r).to_json(),
+                Next::just("ask the coordinator or the human").to_json(),
+            ],
+            _ => Vec::new(),
+        },
     });
     let mut text = match (&caller.scope, caller.source) {
         (Some(s), Some(src)) => format!("scope     {s} (from {})", src.as_str()),

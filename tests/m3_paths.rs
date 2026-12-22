@@ -87,7 +87,7 @@ fn codes(v: &Value) -> Vec<String> {
 fn ttl_precedence_flag_over_env_over_config_over_default() {
     let f = Fixture::new("ttlprec");
     let agent = Agent::start();
-    // No config file and no TABA_TTL: 4h for an agent, none for a human.
+    // No config file and no TABA_TTL: 4h, for an agent and a person.
     let who = agent.call(&f, &f.wt_a, "a1", &["whoami"]);
     assert_eq!(who["lease"]["ttl"], "4h", "{who}");
     assert_eq!(who["lease"]["ttl_source"], "default", "{who}");
@@ -98,7 +98,7 @@ fn ttl_precedence_flag_over_env_over_config_over_default() {
             .unwrap(),
     );
     assert_eq!(human["agent"], "human", "{human}");
-    assert_eq!(human["lease"]["ttl"], "none", "{human}");
+    assert_eq!(human["lease"]["ttl"], "4h", "{human}");
     assert_eq!(human["lease"]["ttl_source"], "default", "{human}");
 
     configure(&f, "lease_ttl = \"1h\"\n");
@@ -215,7 +215,7 @@ fn zero_config_works_and_invalid_ttl_sources_are_named() {
 fn service_ttl_is_collected_by_gc_unless_the_scope_is_kept() {
     let f = Fixture::new("svcttl");
     configure(&f, "log_retention = \"1h\"\n");
-    // A human's lease never expires by time, so only --service-ttl applies.
+    // The leases last 4 h, so only --service-ttl applies.
     let kept = json(&f.taba(&f.wt_b, &run_sleeper("db", &["--service-ttl", "2s"])));
     assert_eq!(kept["ok"], true, "{kept}");
     let keep = f.taba(&f.wt_b, &["keep", "--json"]);
@@ -450,4 +450,76 @@ fn branch_switch_in_a_held_worktree_warns_once() {
         "{after}"
     );
     assert_eq!(f.ps(&[])[0]["status"], "running");
+}
+
+// ------------------------------------------------------------ a person, then an agent (#27)
+
+/// A person starts a server, then an agent works in the same worktree: it is
+/// refused with steps that really end the lease, and takes over once it did.
+#[test]
+fn a_persons_lease_ends_and_passes_to_the_agent() {
+    let f = Fixture::new("human");
+    let agent = Agent::start();
+    let web = json(&f.taba(&f.wt_a, &run_sleeper("web", &[])));
+    let id = web["service"].as_str().expect("started").to_string();
+    let scope = f.scope_of(&f.wt_a);
+
+    let held = agent.call(&f, &f.wt_a, "a1", &["stop", "web"]);
+    let e = &held["error"];
+    assert_eq!(e["code"], "E_SCOPE_HELD", "{held}");
+    assert_eq!(e["details"]["holder"], "human", "{held}");
+    let expires = e["details"]["expires_at"].as_str().expect("an end");
+    let step = e["next"][0]["do"].as_str().unwrap();
+    assert!(step.contains(expires), "{held}");
+    assert!(
+        step.contains(&format!("taba lease end --scope {scope}")),
+        "{held}"
+    );
+    assert!(!e.to_string().contains("process ends"), "no pid: {held}");
+    let who = agent.call(&f, &f.wt_a, "a1", &["whoami"]);
+    assert_eq!(who["you_hold_scope"], false, "{who}");
+    assert_eq!(who["next"][0]["do"], step, "{who}");
+
+    // The agent cannot end it; the person can.
+    let ended = agent.call(&f, &f.wt_a, "a1", &["lease", "end", "--scope", &scope]);
+    assert_eq!(ended["ended"], serde_json::json!([]), "{ended}");
+    let ended = json(&f.taba(&f.outside, &["lease", "end", "--scope", &scope, "--json"]));
+    assert_eq!(ended["ended"][0], scope.as_str(), "{ended}");
+    let who = agent.call(&f, &f.wt_a, "a1", &["whoami"]);
+    assert_eq!(who["you_hold_scope"], true, "{who}");
+    assert_eq!(who["takeover"]["from"], "human", "{who}");
+    let row = service(&f.ps(&[]), &id).expect("still there").clone();
+    assert_eq!(row["instance"], web["instance"], "nothing restarted");
+
+    // Or it just runs out.
+    let db = json(&f.taba(&f.wt_b, &run_sleeper("db", &["--ttl", "1s"])));
+    assert_eq!(db["ok"], true, "{db}");
+    std::thread::sleep(Duration::from_millis(2100));
+    let stop = agent.call(&f, &f.wt_b, "a1", &["stop", "db"]);
+    assert_eq!(stop["ok"], true, "{stop}");
+}
+
+/// A lease recorded by v0.2.7 or older without an end gets one when its
+/// holder next uses taba; an explicit `none` stays.
+#[test]
+fn an_old_endless_default_lease_gets_the_default_ttl() {
+    let f = Fixture::new("oldlease");
+    let run = json(&f.taba(&f.wt_a, &run_sleeper("web", &[])));
+    assert_eq!(run["ok"], true, "{run}");
+    let path = f
+        .home()
+        .join("scopes")
+        .join(format!("{}.json", f.scope_of(&f.wt_a)));
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    rec["lease"]["ttl_secs"] = Value::Null;
+    rec["lease"]["expires_at"] = Value::Null;
+    std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    let who = json(&f.taba(&f.wt_a, &["whoami", "--json"]));
+    assert_eq!(who["lease"]["ttl"], "4h", "{who}");
+    assert!(who["lease"]["expires_at"].is_string(), "{who}");
+
+    let renewed = json(&f.taba(&f.wt_a, &["renew", "--ttl", "none", "--json"]));
+    assert_eq!(renewed["lease"]["ttl"], "none", "{renewed}");
+    let who = json(&f.taba(&f.wt_a, &["whoami", "--json"]));
+    assert_eq!(who["lease"]["ttl"], "none", "{who}");
 }

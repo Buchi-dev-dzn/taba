@@ -129,7 +129,7 @@ pub fn execute(store: &Store, cfg: &Config, caller: &Caller, args: Request) -> R
             }
         }
         let to = holder.agent.clone();
-        let (ttl, source) = cfg.resolve_ttl(None, to == "human")?;
+        let (ttl, source) = cfg.resolve_ttl(None)?;
         rec.holder = holder;
         rec.set_ttl(ttl, source);
         rec.renew(now);

@@ -61,11 +61,11 @@ Claude Code. In Codex and Orca, export it for the session (for example,
 `TABA_AGENT=codex:<session-id>` or `TABA_AGENT=orca:<session-id>`), and set
 `TABA_AGENT_PID` to the long-lived agent process PID when that PID is
 available. Without `TABA_AGENT`, every caller is `human`, so they share one
-identity and human leases do not expire by TTL. These identifiers coordinate
+identity and one lease. These identifiers coordinate
 cooperating agents; they are not credentials.
 
 The first `whoami`, `run`, `renew`, or other mutating command establishes or
-renews the scope lease. An agent lease defaults to four hours; `--ttl`,
+renews the scope lease. A lease defaults to four hours, for agents and people; `--ttl`,
 `TABA_TTL`, then `$TABA_HOME/config.toml`'s `lease_ttl` override it. A live
 lease held by another identity returns `E_SCOPE_HELD`; wait for the holder to
 end or expire, or ask the coordinator. Do not change `--scope` or `--agent`
