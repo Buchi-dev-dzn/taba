@@ -14,6 +14,7 @@ mod ports;
 mod proc;
 mod project;
 mod ready;
+mod restart;
 mod rotate;
 mod runform;
 mod scope;
@@ -332,6 +333,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Stop a service and start it again with its recorded command, directory,
+    /// port and ready check; the URL stays when the port is free again
+    Restart(restart::Args),
     /// Remove stopped services' records and logs (SCOPE/NAME, or --scope)
     Rm {
         /// SCOPE/NAME, or NAME in the caller's scope
@@ -698,10 +702,16 @@ fn main_impl() -> ExitCode {
         let json = env_json();
         return ExitCode::from(emit(json, cmd_ps(None, false)));
     };
+    ExitCode::from(dispatch(cmd, shape, raw))
+}
+
+/// Keep clap's large command dispatch frame out of `main` on Windows.
+#[inline(never)]
+fn dispatch(cmd: Cmd, shape: runform::Shape, raw: Vec<String>) -> u8 {
     let (json_mode, res): (bool, Result<Option<Output>>) = match cmd {
         #[cfg(windows)]
         Cmd::CtrlBreak { attach, pgid } => {
-            return ExitCode::from(proc::ctrl_break_helper(attach, pgid));
+            return proc::ctrl_break_helper(attach, pgid);
         }
         #[cfg(unix)]
         Cmd::Hold {
@@ -711,7 +721,7 @@ fn main_impl() -> ExitCode {
             pgid,
             start_time,
         } => {
-            return ExitCode::from(input::hold(master, fifo, pid, pgid, start_time));
+            return input::hold(master, fifo, pid, pgid, start_time);
         }
         Cmd::Run {
             scope,
@@ -956,11 +966,11 @@ fn main_impl() -> ExitCode {
                     if let Some(value) = value {
                         error::print_json(&value);
                     }
-                    ExitCode::SUCCESS
+                    0
                 }
                 Err(e) => {
                     eprintln!("taba hook: {}", e.message);
-                    ExitCode::from(1)
+                    1
                 }
             };
         }
@@ -1030,7 +1040,7 @@ fn main_impl() -> ExitCode {
         } => {
             let json = json || env_json();
             if watch {
-                return ExitCode::from(watch::run(json, scope, running, interval));
+                return watch::run(json, scope, running, interval);
             }
             let res = if all {
                 listing::cmd_ps_all()
@@ -1061,6 +1071,7 @@ fn main_impl() -> ExitCode {
             json || env_json(),
             cmd_stop(target, scope, agent, timeout, force, reason).map(Some),
         ),
+        Cmd::Restart(a) => (a.json || env_json(), restart::cmd(a).map(Some)),
         Cmd::Rm {
             target,
             scope,
@@ -1073,12 +1084,11 @@ fn main_impl() -> ExitCode {
             cmd_rm(target, scope, agent, force, reason).map(Some),
         ),
     };
-    let code = match res {
+    match res {
         Ok(None) => 0,
         Ok(Some(out)) => emit(json_mode, Ok(out)),
         Err(e) => emit(json_mode, Err(e)),
-    };
-    ExitCode::from(code)
+    }
 }
 
 /// Parses `SCOPE/NAME`, or `NAME` in the caller's scope.
@@ -1424,7 +1434,7 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
 
     let store = Store::open()?;
     let cfg = config::Config::load(store.root())?;
-    cfg.resolve_ttl(a.ttl, caller.is_human())?;
+    cfg.resolve_ttl(a.ttl)?;
     gc::collect(&store, &cfg, false, 5, Some(&scope))?;
     let lock = store.lock()?;
     store.mark_version()?;
@@ -1532,15 +1542,128 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
             details: None,
         });
     }
-    let command: Vec<String> = match port {
-        Some(p) => template
+    let launched = launch(
+        &store,
+        &cfg,
+        Launch {
+            scope: &scope,
+            name: &name,
+            template,
+            dir: &dir,
+            env: &a.env,
+            env_keys,
+            env_hash,
+            port,
+            port_request,
+            agent: &caller.agent,
+            service_ttl: a.service_ttl,
+            moves: Vec::new(),
+            wait_request: wait.map(|w| state::WaitRequest {
+                ms: w.as_millis() as u64,
+                ready: a.ready.as_ref().map(ReadySpec::request).or_else(|| {
+                    short
+                        .is_some_and(|s| s.port_wait)
+                        .then(|| ReadySpec::Port.request())
+                }),
+            }),
+            interactive,
+        },
+    )?;
+    let svc = launched.svc.clone();
+    let log_offset = launched.log_offset;
+    let op = if replacing { "replace" } else { "start" };
+    let publish = || -> Result<()> {
+        store.put_op(&scope, &name, &OpLock::mine(op, &caller.agent))?;
+        store.put(&svc)?;
+        if let (Some(borrow), Some(previous)) = (&delegation, &existing)
+            && let Err(e) = borrows::rebind(&store, borrow, &svc)
+        {
+            let _ = borrows::rebind(&store, borrow, previous);
+            return Err(e);
+        }
+        Ok(())
+    };
+    if let Err(e) = publish() {
+        let restored = store.rollback_start(&svc, existing.as_ref());
+        let _ = store.release_op(&scope, &name);
+        restored?;
+        return Err(e);
+    }
+    launched.publish();
+    // The port is reserved by the record now; wait without the global lock.
+    drop(lock);
+
+    let waited = if short.is_some_and(|s| s.port_wait) {
+        Some(&ReadySpec::Port)
+    } else {
+        check.as_ref()
+    };
+    let (svc, outcome) = await_ready(&store, svc, waited, wait, log_offset)?;
+    run_result(
+        svc,
+        "started",
+        check.as_ref(),
+        wait,
+        outcome,
+        warnings,
+        short,
+    )
+}
+
+/// What [`launch`] starts: `run`'s request, or what `restart` read from the
+/// record. The values in `env` go to the child only.
+pub(crate) struct Launch<'a> {
+    pub scope: &'a str,
+    pub name: &'a str,
+    pub template: Vec<String>,
+    pub dir: &'a std::path::Path,
+    pub env: &'a [(String, String)],
+    pub env_keys: Vec<String>,
+    pub env_hash: Option<String>,
+    pub port: Option<u16>,
+    pub port_request: Option<String>,
+    pub agent: &'a str,
+    pub service_ttl: Option<u64>,
+    pub moves: Vec<Value>,
+    pub wait_request: Option<state::WaitRequest>,
+    pub interactive: bool,
+}
+
+/// A started service whose record is not written yet. Dropped before
+/// [`Launched::publish`], it stops the processes and removes the input FIFO
+/// (in this field order).
+pub(crate) struct Launched {
+    pending: PendingStart,
+    terminal: Option<input::Terminal>,
+    pub svc: Service,
+    /// Where this instance's output starts in the log.
+    pub log_offset: u64,
+}
+
+impl Launched {
+    /// The service record now owns the processes and the FIFO.
+    pub fn publish(mut self) {
+        self.pending.published = true;
+        if let Some(t) = &mut self.terminal {
+            t.keep_fifo();
+        }
+    }
+}
+
+/// Starts the process of `l` for `run` and `restart`. Call under the global
+/// lock; the caller stores the record, then calls [`Launched::publish`].
+pub(crate) fn launch(store: &Store, cfg: &config::Config, l: Launch) -> Result<Launched> {
+    let id = format!("{}/{}", l.scope, l.name);
+    let command: Vec<String> = match l.port {
+        Some(p) => l
+            .template
             .iter()
             .map(|x| x.replace("{port}", &p.to_string()))
             .collect(),
-        None => template.clone(),
+        None => l.template.clone(),
     };
 
-    let log_path = store.log_path(&scope, &name);
+    let log_path = store.log_path(l.scope, l.name);
     state::create_private_dir_all(log_path.parent().expect("log has parent"))?;
     // Rotate before the new process gets the file. Best effort: a failure
     // (for example another program holding the file exclusively on Windows)
@@ -1562,13 +1685,13 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
         "--- taba: {} starting {:?} in {} ---",
         local_timestamp(),
         command,
-        dir.display()
+        l.dir.display()
     )?;
     let log_offset = log.metadata()?.len();
     let log_err = log.try_clone()?;
 
-    let mut terminal = if interactive {
-        Some(input::create(&store, &scope, &name)?)
+    let terminal = if l.interactive {
+        Some(input::create(store, l.scope, l.name)?)
     } else {
         None
     };
@@ -1591,20 +1714,20 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
     }
     #[cfg(not(windows))]
     cmd.args(&command[1..]);
-    cmd.current_dir(&dir)
+    cmd.current_dir(l.dir)
         // Caller identity and output preferences belong to the invoking
         // agent, not nested taba calls made by the service. Explicit --env
         // (or project env) remains a deliberate override.
         .env_remove("TABA_AGENT")
         .env_remove("TABA_AGENT_PID")
         .env_remove("TABA_OUTPUT")
-        .envs(a.env.iter().map(|(k, v)| (k, v)))
-        .env("TABA_SCOPE", &scope)
-        .env("TABA_SERVICE", &name)
+        .envs(l.env.iter().map(|(k, v)| (k, v)))
+        .env("TABA_SCOPE", l.scope)
+        .env("TABA_SERVICE", l.name)
         .stdin(stdin)
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
-    if let Some(p) = port {
+    if let Some(p) = l.port {
         cmd.env("PORT", p.to_string());
     }
     let start_failed = |message: String| {
@@ -1637,62 +1760,54 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
         _ => None,
     };
     let pid = spawned.pid;
-    let kind = input::detect(&command, &dir);
-    let mut svc = Service {
-        scope: scope.clone(),
-        name: name.clone(),
+    let kind = input::detect(&command, l.dir);
+    let svc = Service {
+        scope: l.scope.to_string(),
+        name: l.name.to_string(),
         command,
-        cwd: dir.clone(),
-        port,
+        cwd: l.dir.to_path_buf(),
+        port: l.port,
         pid,
         pgid: spawned.pgid,
         start_time: spawned.start_time,
         log_path: log_path.clone(),
-        command_template: Some(template),
-        port_request,
+        command_template: Some(l.template),
+        port_request: l.port_request,
         instance: Some(format!("{pid}-{}", spawned.start_time)),
-        started_by: Some(caller.agent.clone()),
+        started_by: Some(l.agent.to_string()),
         ready: None,
-        service_ttl_secs: a.service_ttl,
-        service_expires_at: a
+        service_ttl_secs: l.service_ttl,
+        service_expires_at: l
             .service_ttl
             .map(|t| util::rfc3339(util::now_secs().saturating_add(t))),
-        moves: Vec::new(),
+        moves: l.moves,
         stop_requested_at: None,
-        env_keys,
-        env_hash,
+        env_keys: l.env_keys,
+        env_hash: l.env_hash,
+        wait_request: l.wait_request,
         discovered_ports: Vec::new(),
         input,
         dev_kind: (kind != input::Kind::Other).then_some(kind),
     };
-    let op = if replacing { "replace" } else { "start" };
-    let publish = || -> Result<()> {
-        store.put_op(&scope, &name, &OpLock::mine(op, &caller.agent))?;
-        store.put(&svc)?;
-        if let (Some(borrow), Some(previous)) = (&delegation, &existing)
-            && let Err(e) = borrows::rebind(&store, borrow, &svc)
-        {
-            let _ = borrows::rebind(&store, borrow, previous);
-            return Err(e);
-        }
-        Ok(())
-    };
-    if let Err(e) = publish() {
-        let restored = store.rollback_start(&svc, existing.as_ref());
-        let _ = store.release_op(&scope, &name);
-        restored?;
-        return Err(e);
-    }
-    pending.published = true;
-    if let Some(t) = &mut terminal {
-        t.keep_fifo();
-    }
-    drop(terminal);
-    // The port is reserved by the record now; wait without the global lock.
-    drop(lock);
+    Ok(Launched {
+        pending,
+        terminal,
+        svc,
+        log_offset,
+    })
+}
 
-    let outcome = match (&check, wait) {
-        (_, Some(w)) if short.is_some_and(|s| s.port_wait) => ready::wait_for_port(&mut svc, w),
+/// Waits for a started service (`ReadySpec::Port`: for any listening port),
+/// records readiness and discovered ports, and releases the operation lock.
+pub(crate) fn await_ready(
+    store: &Store,
+    mut svc: Service,
+    check: Option<&ReadySpec>,
+    wait: Option<Duration>,
+    log_offset: u64,
+) -> Result<(Service, Outcome)> {
+    let outcome = match (check, wait) {
+        (Some(ReadySpec::Port), Some(w)) => ready::wait_for_port(&mut svc, w),
         (Some(c), Some(w)) => ready::wait(store.root(), &svc, c, w, log_offset),
         _ => {
             thread::sleep(Duration::from_millis(200));
@@ -1703,40 +1818,21 @@ fn run_service(a: RunArgs, form: runform::RunForm) -> Result<Output> {
             }
         }
     };
-
     if matches!(outcome, Outcome::Ready { .. }) && svc.discovered_ports.is_empty() {
         svc.discovered_ports = ready::discover_ports(&svc);
     }
-
-    {
-        let _lock = store.lock()?;
-        if let Outcome::Ready { .. } = &outcome {
-            let check_name = match &check {
-                Some(c) => Some(c.name()),
-                None if short.is_some_and(|s| s.port_wait) => Some("port"),
-                None => None,
-            };
-            if let Some(check) = check_name {
-                svc.ready = Some(state::Ready {
-                    check: check.to_string(),
-                    ready_at: util::now_micros(),
-                });
-            }
-        }
-        if svc.ready.is_some() || !svc.discovered_ports.is_empty() {
-            save_if_current(&store, &svc)?;
-        }
-        store.release_op(&scope, &name)?;
+    let _lock = store.lock()?;
+    if let (Outcome::Ready { .. }, Some(check)) = (&outcome, check) {
+        svc.ready = Some(state::Ready {
+            check: check.name().to_string(),
+            ready_at: util::now_micros(),
+        });
     }
-    run_result(
-        svc,
-        "started",
-        check.as_ref(),
-        wait,
-        outcome,
-        warnings,
-        short,
-    )
+    if svc.ready.is_some() || !svc.discovered_ports.is_empty() {
+        save_if_current(store, &svc)?;
+    }
+    store.release_op(&svc.scope, &svc.name)?;
+    Ok((svc, outcome))
 }
 
 /// Writes `svc` back, but only if the record still describes this
@@ -1842,7 +1938,7 @@ fn run_result(
     short: Option<&Short>,
 ) -> Result<Output> {
     let id = svc.id();
-    let port_wait = short.is_some_and(|s| s.port_wait);
+    let port_wait = short.is_some_and(|s| s.port_wait) || matches!(check, Some(ReadySpec::Port));
     // The short form's port wait ends without an error when no port showed
     // up in time: the service runs, it has no port yet.
     let (outcome, port_found) = match outcome {
@@ -1852,6 +1948,7 @@ fn run_result(
     match outcome {
         Outcome::Ready { ms } => {
             let ready = match check {
+                Some(ReadySpec::Port) if !port_found => None,
                 Some(c) => Some(json!({ "check": c.name(), "ms": ms })),
                 None if port_found => Some(json!({ "check": "port", "ms": ms })),
                 None => None,
@@ -1879,10 +1976,10 @@ fn run_result(
                 out.warnings = warnings;
                 return Ok(out);
             }
-            let verb = if status == "started" {
-                "started"
-            } else {
-                "already running"
+            let verb = match status {
+                "started" => "started",
+                "restarted" => "restarted",
+                _ => "already running",
             };
             let mut text = describe(verb, &svc);
             if svc.input.is_some() {
@@ -1896,7 +1993,9 @@ fn run_result(
                     svc.env_keys.join(", ")
                 ));
             }
-            if let Some(c) = check {
+            if let Some(c) = check
+                && (!matches!(c, ReadySpec::Port) || port_found)
+            {
                 text.push_str(&format!("\n  ready {} check passed in {ms} ms", c.name()));
             }
             let mut out = Output::new(body, text);
@@ -2083,7 +2182,7 @@ fn cmd_whoami(scope: Option<String>, agent: Option<String>) -> Result<Output> {
     let caller = scope::resolve(scope, agent)?;
     let store = Store::open()?;
     let cfg = config::Config::load(store.root())?;
-    let prospective = lease::prospective_lease(&cfg, &caller)?;
+    let prospective = lease::prospective_lease(&cfg)?;
     gc::collect(&store, &cfg, false, 5, caller.scope.as_deref())?;
     let touched = if let Some(s) = &caller.scope {
         let _lock = store.lock()?;
@@ -2110,7 +2209,13 @@ fn cmd_whoami(scope: Option<String>, agent: Option<String>) -> Result<Output> {
         "you_hold_scope": touched.you_hold,
         "lease": caller.scope.as_ref().map(|_| rec.map_or(prospective, |r| r.lease_json(util::now_secs()))),
         "takeover": touched.takeover,
-        "next": if rec.is_some() && !touched.you_hold { vec![Next::just("wait for the live lease to end, or ask the coordinator or human").to_json()] } else { Vec::new() },
+        "next": match (rec, &caller.scope) {
+            (Some(r), Some(s)) if !touched.you_hold => vec![
+                lease::wait_for_lease(s, r).to_json(),
+                Next::just("ask the coordinator or the human").to_json(),
+            ],
+            _ => Vec::new(),
+        },
     });
     let mut text = match (&caller.scope, caller.source) {
         (Some(s), Some(src)) => format!("scope     {s} (from {})", src.as_str()),
@@ -3008,6 +3113,7 @@ mod stop_tests {
                 stop_requested_at: None,
                 env_keys: Vec::new(),
                 env_hash: None,
+                wait_request: None,
                 discovered_ports: Vec::new(),
                 input: None,
                 dev_kind: None,

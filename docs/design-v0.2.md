@@ -164,7 +164,8 @@ replacing `run` take a per-service operation lock. The second one gets
 
 3. **Exclusive borrow (`&mut`).** Restarting, reconfiguring, resetting or
    migrating needs exclusive access. The owner gets it implicitly for the
-   length of one `stop` or replacing `run` (the per-service operation lock).
+   length of one `stop`, `restart` or replacing `run` (the per-service
+   operation lock).
    Anyone else, or the owner for a longer operation, takes
    `taba borrow --mut`. Only one exclusive borrow per service at a time.
    **Deviation from Rust:** an exclusive borrow does *not* wait for shared
@@ -605,8 +606,8 @@ So a lease is **expired** when any of these is true:
 Renewal: `run`, `stop`, `rm`, `borrow`, `renew` and `whoami` by the holder
 renew the lease. `ps` and `logs` renew too, but only when the lease is more
 than 60 s old, so read-heavy agents don't write on every call. A `human`
-holder has no pid and, by default, TTL `none`, so its lease ends only with
-`lease end` (or an explicit TTL).
+holder has no pid, so its lease ends with `lease end` or its TTL (4 h by
+default since #27; it was `none`, which locked agents out for good).
 
 An expired lease is not dropped at once. For `claim_grace` (default
 2 min) only a successor in the same scope can take it over (decision 8):
@@ -625,7 +626,7 @@ The lease TTL is user-configurable; 4 h is only the built-in default
 | 1 | `--ttl DURATION` on `run` (or `renew --ttl`) | `--ttl 8h` | `flag` |
 | 2 | `$TABA_TTL` | `TABA_TTL=1h` | `env` |
 | 3 | `$TABA_HOME/config.toml`, key `lease_ttl` | `lease_ttl = "4h"` | `config` |
-| 4 | built-in default | 4 h for agents, `none` for `human` | `default` |
+| 4 | built-in default | 4 h | `default` |
 
 `DURATION` is an integer with a unit (`90s`, `30m`, `4h`, `2d`) or `none`
 (no expiry by time; the lease still ends when the holder's process is gone
@@ -670,7 +671,7 @@ Two kinds of lock, with different lifetimes:
    `logs` only try it once: when it is busy they skip the lease renewal and
    read without it, so a suspended taba never blocks them.
 2. **Per-service operation lock** (`ops/<scope>/<name>.json`). A record with
-   the operation (`stop`, `replace`, `exclusive_borrow`), taba's own pid and
+   the operation (`stop`, `replace`, `restart`, `exclusive_borrow`), taba's own pid and
    start time, and an expiry. It is created under the global lock (it is
    refused if one exists and its holder is still alive), and the slow part
    (signal and wait, spawn and wait for ready, the `-- CMD` of an exclusive
@@ -835,18 +836,22 @@ goes. taba therefore does not depend on the old agent doing anything.
 | `E_SCOPE_HELD` | 3 | Mutation in the caller's own scope while another agent holds it under a live lease (holder process alive). Names the holder, its pid, last renewal and expiry. | wait: the scope passes automatically once the holder's process ends; ask the coordinator or the human |
 | `E_LEASE_LIVE` | 3 | `move --take` while the lease is live. | wait until the holder ends or `expires_at`; ask the human |
 | `E_LOCKED` | 3 | Another agent holds an exclusive borrow. | retry after `expires_at`, or `--wait-lock SECS` |
-| `E_BUSY` | 3 | Another `stop` or replacing `run` is in flight, or the global state lock stayed held for `$TABA_LOCK_TIMEOUT` (details: `path`, `waited_secs`, `holder_pid` if recorded). | retry; `taba ps S/N` |
-| `E_BORROWED` | 3 | `stop` or `rm` of a service with live borrows from other scopes (decision 3). Details list the borrowers and the claim queue. | `taba disown S/N` (hands it to the first claimant or borrower); `taba move S/N --to <borrower scope>`; ask the human (`--force --reason`) |
+| `E_BUSY` | 3 | Another `stop`, `restart` or replacing `run` is in flight, or the global state lock stayed held for `$TABA_LOCK_TIMEOUT` (details: `path`, `waited_secs`, `holder_pid` if recorded). | retry; `taba ps S/N` |
+| `E_BORROWED` | 3 | `stop`, `restart` or `rm` of a service with live borrows from other scopes (decision 3). Details list the borrowers and the claim queue. | `taba disown S/N` (hands it to the first claimant or borrower); `taba move S/N --to <borrower scope>`; ask the human (`--force --reason`) |
 | `E_NO_CLAIMANT` | 3 | `disown` of a service with no live claimant and no borrower. | `taba stop S/N` (nothing depends on it) |
 | `E_DANGLING` | 5 | Borrow's instance is gone (stopped, replaced, or the port now belongs to something else). | `taba borrow S/N` again (new URL in details) |
 | `E_STILL_RUNNING` | 3 | `rm` of a running service (v0.1 behaviour). | `taba stop S/N` |
 | `E_UNVERIFIABLE` | 1 | The recorded pid is alive but is no longer the process taba started (start time differs). v0.1 reports this case as `exited` and never signals it; v0.2 keeps the no-signal rule and names the case. | `taba ps --all` |
 | `E_SIGNAL_FAILED` | 1 | `kill` on the process group failed. | — |
+| `E_ENV_REQUIRED` | 2 | `restart` of a service started with `--env`, without its values. | repeat them with `--env` |
 | `E_FORCE_NEEDS_REASON` | 2 | `--force` without `--reason`. | — |
 | `E_CONFIG` | 1 | `$TABA_HOME/config.toml` or `$TABA_TTL` is unreadable or has an invalid value. Details name the source and key. | fix or remove the value |
 | `E_STATE` | 1 | State directory unreadable, or the schema is too new. An empty or damaged service or scope record (a missing one just means "no record") gives `details.reason: "unreadable"` with the `path`; taba never replaces or rewrites it on its own. | `taba rm S/N --force --reason …` (unreadable service record, and its log) or `taba rm --scope S --force --reason …` (the scope's unreadable records and its unreadable scope record) |
 
 Warnings (`warnings[]`, never fatal): `W_BRANCH_CHANGED`,
+`W_FOREIGN_SCOPE` (a change to a worktree-derived scope from outside its
+worktree; also an `acted_from_elsewhere` event, since identity is only a
+claim, #33),
 `W_LEASE_RENEWED`, `W_TOOK_OVER` (this call took over a scope whose holder
 had ended; lists the previous holder and the services), `W_BORROW_BROKEN`
 (a borrower's instance was replaced or force-stopped), `W_HANDED_OVER` (this scope now
@@ -1192,6 +1197,93 @@ The command exits 3 if any service was refused.
 
 Errors: `E_NOT_FOUND, E_NO_SCOPE, E_NOT_OWNER, E_SCOPE_HELD, E_BORROWED,
 E_BUSY, E_LOCKED, E_UNVERIFIABLE, E_SIGNAL_FAILED, E_FORCE_NEEDS_REASON`.
+
+### `taba restart` (new, issue #43)
+
+```sh
+taba restart S/N | N [--wait[=SECS]] [--ready tcp | http:PATH | log:REGEX]
+             [--env KEY=VALUE]... [--timeout SECS] [--force --reason TEXT] [--json]
+```
+
+A restart is `stop` followed by a replacing `run` of the recorded settings,
+done as **one** mutation under the operation lock (op `restart`), so nobody
+can start, replace or stop the service in between. It is a one-shot action,
+not supervision: taba never restarts anything on its own.
+
+- **Who may restart:** exactly `stop`'s rules (rule 3 and rule 6). The
+  owner scope's holder, or the holder of an exclusive borrow on the service;
+  anyone else gets `E_NOT_OWNER` (also a human without a scope). An owner is
+  refused with `E_BORROWED` while other scopes hold shared borrows, and with
+  `E_LOCKED` while another scope holds the exclusive borrow. Unlike `stop`, a
+  restart by another scope is never an early Drop: it always needs
+  `--force --reason`, which is recorded as `force_restart` in `events.jsonl`
+  (same fields as `force_stop`) and skips the ownership, lease and borrow
+  checks, never the identity check.
+- **What is reused:** the record's `command_template`, `cwd` and
+  `port_request`, its `--service-ttl` (restarted from now) and its move
+  history. `run` records its `--wait` timeout and `--ready` spec in
+  `wait_request` (an optional record field, absent in older records), and
+  `restart` reuses them; `--wait[=SECS]` and `--ready` override them. Without
+  either, `restart` keeps v0.1's 200 ms alive check, like `run`. The child's
+  inherited environment is the restarting taba's, as for `run`. An
+  interactive service stays interactive. `started_by` becomes the restarting agent.
+- **`--env` values:** the record has only their names and a keyed
+  fingerprint, never the values. They come from `restart --env`, which must
+  name every recorded variable (values may differ), else from the service's
+  `taba.toml` entry if its `env` still matches the fingerprint. Otherwise
+  `E_ENV_REQUIRED` (exit 2), before anything is stopped.
+- **Identity:** the service keeps its `SCOPE/NAME`, owner, log file (a new
+  `--- taba: ... starting` line is appended) and claim queue. It gets a new
+  `instance`.
+- **Port:** a fixed port is required again (`E_PORT_IN_USE` /
+  `E_PORT_CLAIMED` if something else took it in between). For `auto` and
+  `auto:START`, the old port is kept when it is free again, so the URL does
+  not change; otherwise the lowest free port of the range is taken, with
+  `W_PORT_CHANGED`. taba waits up to 3 s for the stopped server to release
+  its port before deciding.
+- **Borrows:** shared borrows of the old instance are marked broken (as after
+  a forced stop): they check as `E_DANGLING` with the new URL. The caller's
+  own exclusive borrow is rebound to the new instance, as with a replacing
+  `run` under `borrow --mut`. A forced restart breaks every borrow.
+- **Concurrency:** a second `restart`, a `stop` or a replacing `run` while one
+  is in flight gets `E_BUSY`, so running the same `restart` twice at once
+  restarts once.
+- **Failure:** if the old instance cannot be signalled, `E_SIGNAL_FAILED` and
+  nothing is started. If the new instance cannot be started, the error is
+  `run`'s (`E_START_FAILED`, `E_NOT_READY`, `E_PORT_IN_USE`, ...) and the
+  service is left stopped, with a `next` to retry the restart.
+- An exited service is simply started again (`previous.result` is
+  `not_running`).
+
+Success, `--json` (the `run` envelope with `status: "restarted"`, plus
+`previous`):
+
+```json
+{
+  "ok": true,
+  "status": "restarted",
+  "service": "login-fix-3f9a/web",
+  "scope": "login-fix-3f9a",
+  "name": "web",
+  "url": "http://localhost:4113",
+  "port": 4113,
+  "instance": "41388-1795502611043765",
+  "ready": { "check": "tcp", "ms": 910 },
+  "pid": 41388,
+  "directory": "/Users/me/wt/login-fix",
+  "log_path": "/Users/me/.taba/logs/login-fix-3f9a/web.log",
+  "previous": { "instance": "41230-1795502011043765", "pid": 41230, "port": 4113, "result": "stopped" },
+  "warnings": []
+}
+```
+
+`previous.result` is `stopped`, `killed` or `not_running`; `"forced": true`
+is added after `--force`.
+
+Errors: `E_NOT_FOUND, E_NO_SCOPE, E_NOT_OWNER, E_SCOPE_HELD, E_BORROWED,
+E_LOCKED, E_BUSY, E_ENV_REQUIRED, E_SIGNAL_FAILED, E_FORCE_NEEDS_REASON, E_PORT_IN_USE,
+E_PORT_CLAIMED, E_NO_FREE_PORT, E_START_FAILED, E_NOT_READY, E_CONFIG,
+E_STATE`.
 
 ### `taba rm` (extended)
 
@@ -1570,6 +1662,11 @@ one `lsof` at most.
    failed PreToolUse hook is not to block. A team that wants fail-closed can
    set `"onFailure": "block"` (documented for Claude Code v2.1.295+).
 
+It also renews the leases held by the hook's session (#29), since a tool
+call shows that the session is alive: at most once a minute, without waiting
+for the state lock, and never for a lease that was ended or belongs to
+another agent. Recording the harness's pid instead is still unverified.
+
 **SessionEnd.** Runs `taba lease end --agent claude-code:<session_id>` and
 nothing else. The hooks reference gives SessionEnd hooks a shared 1.5 s
 budget, too short to stop servers safely. Actual cleanup happens in the next
@@ -1929,8 +2026,8 @@ holds the other way round for taba inside WSL in mirrored mode.
 5. TTL precedence: with `lease_ttl = "1h"` in `config.toml`, `whoami --json`
    shows `ttl: "1h", ttl_source: "config"`; with `TABA_TTL=2h` also set,
    `2h` / `env`; with `run --ttl 30m` as well, `30m` / `flag`. With no
-   config file and no `TABA_TTL`, an agent gets `4h` / `default` and a
-   `human` gets `none` / `default`. `ps --json` shows the same `lease`
+   config file and no `TABA_TTL`, agents and
+   `human` get `4h` / `default`. `ps --json` shows the same `lease`
    fields.
 6. `--ttl none`: `expires_at` is `null`, and the service survives
    `gc` long after any TTL would have passed, until the holder's pid is
@@ -2105,8 +2202,8 @@ are kept so that "decision N" references above stay valid.
 2. **Lease TTL is user-configurable, and a database shared by several
    worktrees is borrowed, not given its own scope.**
    - TTL precedence: `--ttl` on `run` (or `renew`) > `$TABA_TTL` >
-     `$TABA_HOME/config.toml` (`lease_ttl`) > built-in default (4 h for
-     agents, `none` for `human`). `none` means no expiry by time. The
+     `$TABA_HOME/config.toml` (`lease_ttl`) > built-in default (4 h;
+     originally `none` for `human`, changed in #27). `none` means no expiry by time. The
      config file is optional and also holds `claim_grace` (default 2 min,
      decision 8), `gc_grace` (default 10 min) and `log_retention`
      (default 24 h); taba works with zero

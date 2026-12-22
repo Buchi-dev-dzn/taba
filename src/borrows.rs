@@ -331,10 +331,16 @@ pub fn cmd(store: &Store, cfg: &Config, caller: &Caller, a: Request) -> Result<O
         let status = result?;
         out.body.insert("exit_code".into(), json!(status.code()));
         if !status.success() {
-            out.failure = Some(TabaError::new(
-                "E_BORROW_COMMAND",
-                format!("borrowed command exited with {status}"),
-            ));
+            out.failure = Some(
+                TabaError::new(
+                    "E_BORROW_COMMAND",
+                    format!("borrowed command exited with {status}"),
+                )
+                .details(json!({ "borrow": b.id, "service": b.service, "exit_code": status.code() }))
+                .next(Next::just(
+                    "read the command's output and fix the cause, then borrow again (this borrow has ended)",
+                )),
+            );
         }
     }
     Ok(out)

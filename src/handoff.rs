@@ -75,6 +75,9 @@ pub fn execute(store: &Store, cfg: &Config, caller: &Caller, args: Request) -> R
             )?;
         }
         claims::transfer(store, &svc, &to, "give")?;
+        if let Some(old) = old.as_ref().filter(|_| owner && reason.is_none()) {
+            lease::note_foreign(store, caller, old)?;
+        }
         let new_id = format!("{to}/{name}");
         Ok(Output::new(
             json!({"service":new_id,"from":svc.id(),"how":"give","instance":svc.instance(),"url":svc.url(),"borrows":{"rewritten":active.iter().filter(|b|b.scope!=to).map(|b|&b.id).collect::<Vec<_>>(),"ended":active.iter().filter(|b|b.scope==to).map(|b|&b.id).collect::<Vec<_>>()}}),
@@ -129,7 +132,7 @@ pub fn execute(store: &Store, cfg: &Config, caller: &Caller, args: Request) -> R
             }
         }
         let to = holder.agent.clone();
-        let (ttl, source) = cfg.resolve_ttl(None, to == "human")?;
+        let (ttl, source) = cfg.resolve_ttl(None)?;
         rec.holder = holder;
         rec.set_ttl(ttl, source);
         rec.renew(now);
@@ -137,6 +140,7 @@ pub fn execute(store: &Store, cfg: &Config, caller: &Caller, args: Request) -> R
         rec.moves.push(event.clone());
         store.put_scope(&rec)?;
         store.append_event(&event)?;
+        lease::note_foreign(store, caller, &rec)?;
         Ok(Output::new(
             json!({"scope":scope,"from":from,"to":to,"how":how,"services":services.iter().map(|s|json!({"service":s.id(),"status":crate::status_of(store,s),"instance":s.instance(),"url":s.url()})).collect::<Vec<_>>(),"lease":rec.lease_json(now)}),
             format!("moved {scope} from {from} to {to}"),

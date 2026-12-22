@@ -1,7 +1,7 @@
 //! FIFO queues for services whose owner may leave.
 use crate::{
     config::Config,
-    error::{Output, Result, TabaError},
+    error::{Next, Output, Result, TabaError},
     lease::{self, Access, Holder},
     scope::Caller,
     state::{Service, Store},
@@ -223,6 +223,15 @@ pub fn disown(
             }
             offer(store, &svc, "disown", false)?.ok_or_else(|| {
                 TabaError::new("E_NO_CLAIMANT", format!("{}: nobody is waiting", svc.id()))
+                    .details(json!({ "service": svc.id() }))
+                    .next(Next::run(
+                        "if nobody needs the service, stop it",
+                        format!("taba stop {}", svc.id()),
+                    ))
+                    .next(Next::just(&format!(
+                        "to hand it over, have the other scope run `taba claim {}`, then disown again",
+                        svc.id()
+                    )))
             })
         })();
         match res {
@@ -313,6 +322,7 @@ mod tests {
                 stop_requested_at: None,
                 env_keys: Vec::new(),
                 env_hash: None,
+                wait_request: None,
                 discovered_ports: Vec::new(),
                 input: None,
                 dev_kind: None,

@@ -15,7 +15,9 @@ use crate::state::Store;
 use crate::util::{now_secs, parse_rfc3339, rfc3339};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Holder {
@@ -239,17 +241,15 @@ pub fn agent_pid_from_env() -> Option<(i32, u64)> {
 pub fn scope_held(scope: &str, rec: &ScopeRecord, now: u64) -> TabaError {
     let h = &rec.holder;
     let pid = h.pid.map(|p| format!(", pid {p}")).unwrap_or_default();
-    let until = rec
-        .lease
-        .expires_at
-        .clone()
-        .unwrap_or_else(|| "no expiry by time".into());
+    let until = rec.lease.expires_at.as_deref().unwrap_or("never by time");
     TabaError::new(
         "E_SCOPE_HELD",
         format!(
             "scope {scope} is held by {}{pid} under a live lease (renewed {}, expires {until}); \
-             it passes to you automatically when the holder's process ends",
-            h.agent, rec.lease.renewed_at
+             it passes to you automatically when {}",
+            h.agent,
+            rec.lease.renewed_at,
+            lease_ends_when(scope, rec)
         ),
     )
     .details(json!({
@@ -260,10 +260,32 @@ pub fn scope_held(scope: &str, rec: &ScopeRecord, now: u64) -> TabaError {
         "expires_at": rec.lease.expires_at,
         "lease": rec.lease_json(now),
     }))
-    .next(Next::just(
-        "wait: the scope passes to you automatically once the holder's process ends",
-    ))
+    .next(wait_for_lease(scope, rec))
     .next(Next::just("ask the coordinator or the human"))
+}
+
+/// What ends the live lease of `rec`: only what applies to this holder.
+fn lease_ends_when(scope: &str, rec: &ScopeRecord) -> String {
+    let mut ways = Vec::new();
+    if rec.holder.pid.is_some() {
+        ways.push("the holder's process ends".to_string());
+    }
+    if let Some(at) = &rec.lease.expires_at {
+        ways.push(format!("the lease expires at {at} (if not renewed)"));
+    }
+    ways.push(format!(
+        "{} runs `taba lease end --scope {scope}`, which stops nothing",
+        rec.holder.agent
+    ));
+    ways.join(", or ")
+}
+
+/// The next step for a caller that finds the scope held by someone else.
+pub fn wait_for_lease(scope: &str, rec: &ScopeRecord) -> Next {
+    Next::just(&format!(
+        "wait: the scope passes to you automatically when {}",
+        lease_ends_when(scope, rec)
+    ))
 }
 
 fn new_record(
@@ -273,7 +295,7 @@ fn new_record(
     ttl_flag: Option<Ttl>,
     now: u64,
 ) -> Result<ScopeRecord> {
-    let (ttl, source) = cfg.resolve_ttl(ttl_flag, caller.is_human())?;
+    let (ttl, source) = cfg.resolve_ttl(ttl_flag)?;
     let mut rec = ScopeRecord {
         scope: scope.to_string(),
         source: caller.source.map(|s| s.as_str().to_string()),
@@ -299,6 +321,56 @@ fn new_record(
     rec.set_ttl(ttl, source);
     rec.renew(now);
     Ok(rec)
+}
+
+/// Scopes this process acted on from outside their worktree, and the warnings
+/// for them that no reply has shown yet.
+static FOREIGN: Mutex<(BTreeSet<String>, Vec<Warning>)> = Mutex::new((BTreeSet::new(), Vec::new()));
+
+/// Drains the `W_FOREIGN_SCOPE` warnings collected so far.
+pub fn take_foreign() -> Vec<Warning> {
+    FOREIGN
+        .lock()
+        .map(|mut f| std::mem::take(&mut f.1))
+        .unwrap_or_default()
+}
+
+/// Records and warns when the caller changes something in the scope of `rec`
+/// from outside its worktree (#33). Identity is self-reported, so anyone can
+/// name another scope and its holder; this leaves a trace of it. Only for
+/// scopes derived from a worktree: a scope named with `--scope` or
+/// `TABA_SCOPE` may be shared by several on purpose. Once per command and
+/// scope. Call under the global lock.
+pub fn note_foreign(store: &Store, caller: &Caller, rec: &ScopeRecord) -> Result<()> {
+    let Some(worktree) = &rec.worktree else {
+        return Ok(());
+    };
+    if rec.source.as_deref() != Some("git") || caller.worktree.as_ref() == Some(worktree) {
+        return Ok(());
+    }
+    let mut foreign = FOREIGN.lock().unwrap_or_else(|e| e.into_inner());
+    if !foreign.0.insert(rec.scope.clone()) {
+        return Ok(());
+    }
+    store.append_event(&json!({
+        "at": rfc3339(now_secs()), "event": "acted_from_elsewhere", "scope": rec.scope,
+        // Only the subcommand: later arguments can hold secrets.
+        "command": std::env::args().nth(1),
+        "agent": caller.agent, "cwd": caller.cwd, "worktree": worktree,
+    }))?;
+    foreign.1.push(Warning {
+        code: "W_FOREIGN_SCOPE",
+        message: format!(
+            "acted on scope {} from {}, outside its worktree {}; this was recorded in events.jsonl",
+            rec.scope,
+            crate::util::tilde(&caller.cwd),
+            crate::util::tilde(worktree)
+        ),
+        details: Some(json!({
+            "scope": rec.scope, "worktree": worktree, "cwd": caller.cwd,
+        })),
+    });
+    Ok(())
 }
 
 /// Renews, creates or takes over the caller's scope `scope` according to
@@ -337,6 +409,12 @@ pub fn touch(
         if access != Access::Peek || (stale && state.is_live()) {
             if let Some(t) = ttl_flag {
                 rec.set_ttl(t, TtlSource::Flag);
+            } else if rec.lease.ttl_secs.is_none()
+                && rec.lease.ttl_source == TtlSource::Default.as_str()
+            {
+                // Up to v0.2.7 a person's default lease had no end.
+                let (ttl, source) = cfg.resolve_ttl(None)?;
+                rec.set_ttl(ttl, source);
             }
             if caller.agent_pid.is_some() {
                 rec.holder = Holder::of(caller);
@@ -349,7 +427,7 @@ pub fn touch(
             out.takeover_available = true;
         } else {
             let from = rec.holder.agent.clone();
-            let (ttl, source) = cfg.resolve_ttl(ttl_flag, caller.is_human())?;
+            let (ttl, source) = cfg.resolve_ttl(ttl_flag)?;
             rec.holder = Holder::of(caller);
             rec.set_ttl(ttl, source);
             rec.renew(now);
@@ -419,6 +497,9 @@ pub fn touch(
     if changed {
         store.put_scope(&rec)?;
     }
+    if out.you_hold && !matches!(access, Access::Observe | Access::Peek) {
+        note_foreign(store, caller, &rec)?;
+    }
     out.record = Some(rec);
     Ok(out)
 }
@@ -469,8 +550,8 @@ fn queue_notice(store: &Store, scope: &str, notice: Notice) -> Result<()> {
 
 /// The lease as `whoami` shows it when there is no record yet: what a new
 /// lease would get.
-pub fn prospective_lease(cfg: &Config, caller: &Caller) -> Result<Value> {
-    let (ttl, source) = cfg.resolve_ttl(None, caller.is_human())?;
+pub fn prospective_lease(cfg: &Config) -> Result<Value> {
+    let (ttl, source) = cfg.resolve_ttl(None)?;
     Ok(json!({
         "state": "none",
         "ttl": ttl.display(),
@@ -478,6 +559,45 @@ pub fn prospective_lease(cfg: &Config, caller: &Caller) -> Result<Value> {
         "renewed_at": null,
         "expires_at": null,
     }))
+}
+
+/// Renews every lease `agent` holds: a tool hook just showed that its session
+/// is at work, even if it does not use taba for hours. Like a taba command by
+/// the holder, this also revives a lease whose TTL has passed, but never one
+/// that was ended or whose recorded process is gone. It takes nothing over,
+/// and leaves everything as it is while another process holds the state lock.
+pub fn renew_active(store: &Store, agent: &str) -> Result<()> {
+    let now = now_secs();
+    let due = |rec: &ScopeRecord| {
+        // Without a TTL there is nothing to extend. Skip fresh leases, so
+        // that most hook calls write nothing.
+        let fresh = rec.lease.ttl_secs.is_none_or(|ttl| {
+            parse_rfc3339(&rec.lease.renewed_at).is_some_and(|t| now < t + (ttl / 2).min(60))
+        });
+        rec.holder.agent == agent
+            && !fresh
+            && !rec.holder.pid_gone()
+            && matches!(
+                rec.state(now),
+                LeaseState::Live
+                    | LeaseState::Expired {
+                        why: "ttl_expired",
+                        ..
+                    }
+            )
+    };
+    if !store.list_scopes()?.iter().any(due) {
+        return Ok(());
+    }
+    let Some(_lock) = store.try_lock()? else {
+        return Ok(());
+    };
+    // Read again: it may have changed before the lock was taken.
+    for mut rec in store.list_scopes()?.into_iter().filter(due) {
+        rec.renew(now);
+        store.put_scope(&rec)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- commands
@@ -528,6 +648,9 @@ pub fn cmd_lease_end(caller: &Caller, scope_flag: bool) -> Result<crate::error::
         store.append_event(&json!({
             "at": rfc3339(now), "event": "lease_ended", "scope": rec.scope, "agent": caller.agent,
         }))?;
+        if scope_flag {
+            note_foreign(&store, caller, &rec)?;
+        }
         ended.push(rec.scope.clone());
     }
     let text = if ended.is_empty() {

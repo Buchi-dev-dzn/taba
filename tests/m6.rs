@@ -186,3 +186,65 @@ fn equivalent_command_shapes_get_the_same_decision() {
     }
     assert!(http_ok(port));
 }
+
+/// #29: Bash calls without any taba command keep the session's lease alive.
+#[test]
+fn pre_tool_use_renews_only_the_sessions_own_lease() {
+    let f = Fixture::new("hook_renew");
+    let start = |cwd: &Path, agent: &str| {
+        let out = f
+            .cmd(cwd, &["renew", "--ttl", "1h", "--json"])
+            .env("TABA_AGENT", agent)
+            .output()
+            .unwrap();
+        let scope = json(&out)["scope"].as_str().unwrap().to_string();
+        f.home().join("scopes").join(format!("{scope}.json"))
+    };
+    let read =
+        |path: &Path| -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() };
+    let old = "2020-01-01T00:00:00Z";
+    let far = "2099-01-01T00:00:00Z";
+    // As if last renewed long ago, ending at `expires`.
+    let age = |path: &Path, expires: &str| {
+        let mut rec = read(path);
+        rec["lease"]["renewed_at"] = json!(old);
+        rec["lease"]["expires_at"] = json!(expires);
+        std::fs::write(path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    };
+    let own = start(&f.wt_a, "claude-code:worker-a");
+    let other = start(&f.wt_b, "claude-code:worker-b");
+    let bash = |cwd: &Path| hook(&f, cwd, "claude-code", "pre-tool-use", "cargo test", None);
+
+    // From any directory; another session's lease stays as it is.
+    age(&own, far);
+    age(&other, far);
+    assert!(decision(&bash(&f.outside)).is_null());
+    let rec = read(&own);
+    assert_ne!(rec["lease"]["renewed_at"], old, "{rec}");
+    assert_ne!(rec["lease"]["expires_at"], far, "{rec}");
+    assert_eq!(rec["lease"]["ttl_secs"], 3600, "{rec}");
+    assert_eq!(read(&other)["lease"]["renewed_at"], old);
+
+    // A fresh lease is not written again.
+    let before = std::fs::read(&own).unwrap();
+    bash(&f.wt_a);
+    assert_eq!(std::fs::read(&own).unwrap(), before);
+
+    // A TTL that passed while the session was idle: still its own lease. It
+    // does not take over another session's, even in that worktree.
+    age(&own, old);
+    age(&other, old);
+    bash(&f.wt_b);
+    assert_ne!(read(&own)["lease"]["renewed_at"], old);
+    let rec = read(&other);
+    assert_eq!(rec["lease"]["renewed_at"], old, "{rec}");
+    assert_eq!(rec["holder"]["agent"], "claude-code:worker-b", "{rec}");
+
+    // An ended session is not revived.
+    hook(&f, &f.wt_a, "claude-code", "session-end", "", None);
+    age(&own, far);
+    bash(&f.wt_a);
+    let rec = read(&own);
+    assert_eq!(rec["lease"]["end_reason"], "lease_ended", "{rec}");
+    assert_eq!(rec["lease"]["renewed_at"], old, "{rec}");
+}

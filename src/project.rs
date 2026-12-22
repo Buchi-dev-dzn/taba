@@ -330,11 +330,7 @@ pub fn parse_env_args(args: &[String]) -> Result<Vec<(String, String)>> {
 
 /// The text form of a ready check, as `--ready` and taba.toml take it.
 pub fn ready_text(r: &ReadySpec) -> String {
-    match r {
-        ReadySpec::Tcp => "tcp".into(),
-        ReadySpec::Http(p) => format!("http:{p}"),
-        ReadySpec::Log(re) => format!("log:{}", re.as_str()),
-    }
+    r.request()
 }
 
 /// What `run --save` asks to write. `wait`, `ready`, `service_ttl` and
@@ -579,7 +575,7 @@ pub fn write_save(plan: &SavePlan) -> Result<SavePlan> {
     if let Some(old) = services.get(&plan.def.name).and_then(|i| i.as_table()) {
         // Keep the comment above the replaced table.
         table.decor_mut().clone_from(old.decor());
-        table.set_position(old.position().unwrap_or(0));
+        table.set_position(old.position().or(Some(0)));
     }
     services.insert(&plan.def.name, toml_edit::Item::Table(table));
     // NamedTempFile uses exclusive creation and owner-only Unix permissions;

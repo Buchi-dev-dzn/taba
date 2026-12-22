@@ -33,13 +33,13 @@ belongs to which task, and only that task can stop its processes.
 
 Download an archive and `SHA256SUMS` from [GitHub Releases](https://github.com/Buchi-dev-dzn/taba/releases). Pick the archive for your OS and CPU:
 
-| Platform | v0.2.7 archive |
+| Platform | v0.2.8 archive |
 | --- | --- |
-| macOS Apple Silicon | `taba-v0.2.7-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `taba-v0.2.7-x86_64-apple-darwin.tar.gz` |
-| Windows x86_64 | `taba-v0.2.7-x86_64-pc-windows-msvc.zip` |
-| Linux x86_64 (GNU/glibc) | `taba-v0.2.7-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux arm64 (GNU/glibc) | `taba-v0.2.7-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS Apple Silicon | `taba-v0.2.8-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `taba-v0.2.8-x86_64-apple-darwin.tar.gz` |
+| Windows x86_64 | `taba-v0.2.8-x86_64-pc-windows-msvc.zip` |
+| Linux x86_64 (GNU/glibc) | `taba-v0.2.8-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 (GNU/glibc) | `taba-v0.2.8-aarch64-unknown-linux-gnu.tar.gz` |
 
 Compare the archive's SHA-256 with the matching line in `SHA256SUMS`: use
 `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux, or
@@ -55,10 +55,10 @@ bump the minor version.
 To build the released version from Git with Rust and Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/Buchi-dev-dzn/taba.git --tag v0.2.7 taba
+cargo install --locked --git https://github.com/Buchi-dev-dzn/taba.git --tag v0.2.8 taba
 ```
 
-The pinned command requires the published `v0.2.7` tag. To build a local
+The pinned command requires the published `v0.2.8` tag. To build a local
 checkout instead:
 
 ```sh
@@ -82,9 +82,9 @@ bar for each archive it downloads (bytes so far when the size is unknown)
 and one line per verification with its result:
 
 ```text
-Downloading taba-v0.2.7-aarch64-apple-darwin.tar.gz
+Downloading taba-v0.2.8-aarch64-apple-darwin.tar.gz
 [##################------------]  61%  2.1/3.4 MB
-Verifying taba-v0.2.7-aarch64-apple-darwin.tar.gz (SHA256SUMS, archive contents) ... ok
+Verifying taba-v0.2.8-aarch64-apple-darwin.tar.gz (SHA256SUMS, archive contents) ... ok
 ```
 
 It also downloads and verifies the archive of the version you run, to prove
@@ -327,6 +327,28 @@ taba stop billing/web --force --reason "stuck since lunch"
 
 ![taba stop --scope billing stops two services and leaves login-fix running](docs/images/stop-scope.svg)
 
+**Restart a service with the settings it was started with.** `restart` stops
+the service and starts its recorded command again, in the same directory,
+with the same port request and ready check, as one operation. With
+`--port auto` the URL stays the same when the old port is free again, so
+nothing else needs a new URL; the instance changes. It follows `stop`'s
+rules: only the owner (or the holder of an exclusive borrow) restarts a
+service, other scopes' shared borrows refuse it with `E_BORROWED`, and
+`--force --reason` overrides and is recorded. A second `restart` or `stop`
+while one is in flight gets `E_BUSY`.
+
+```sh
+taba restart web              # stop, then start the same command again
+taba restart web --wait=60    # wait up to 60 s for the new instance
+taba restart api --env API_TOKEN="$API_TOKEN"   # started with --env: give the values again
+```
+
+taba never stores `--env` values, so a service that was started with some
+needs all of them again, with the same or new values; otherwise `restart`
+fails with `E_ENV_REQUIRED`, names the variables, and leaves the service
+running. A service from `taba.toml` takes them from the file, as long as its
+`env` there has not changed since the start.
+
 **Clean up when the task is done.** Stopped services stay in `ps` so you can
 still read their logs. `rm` deletes their records and logs, and refuses
 services that are still running:
@@ -562,7 +584,7 @@ taba is meant for AI coding agents as much as for people:
   `orca:<session-id>`) and, where available, set `TABA_AGENT_PID` to the
   long-lived agent process PID. Claude Code's optional hooks set its
   identity. Without `TABA_AGENT`, callers are all `human`, sharing one
-  identity and its non-expiring default lease. Identity coordinates
+  identity and one lease. Identity coordinates
   cooperative agents; it is not a credential.
 - **Errors are machine-readable.** With `--json` (or `TABA_OUTPUT=json`),
   every command prints one JSON document on stdout for success and failure,
@@ -628,8 +650,8 @@ mkdir -p .claude/skills && cp -R /path/to/taba/skills/taba .claude/skills/
 ### Optional tool hooks
 
 Add the following to Claude Code's project or user settings to set the
-session identity, guard common shell stop commands and mark the lease ended
-when the session ends:
+session identity, guard common shell stop commands, keep the session's leases
+alive while it works, and mark them ended when the session ends:
 
 ```json
 {
@@ -648,6 +670,12 @@ identity. Claude Code asks for confirmation on `taba … --force` for every
 hooked agent; it cannot distinguish a coordinator from a worker. Codex
 [does not support that hook decision](https://developers.openai.com/codex/hooks#pretooluse),
 so taba denies the forced tool call and directs the agent to a human.
+
+Each hooked Bash call also renews the leases its session holds, so an agent
+that works for hours without a taba command keeps its servers. A session
+without the PreToolUse hook, or one that makes no Bash call for the whole
+TTL, relies on the TTL alone (`4h` by default, see
+[Agent leases and cleanup](#agent-leases-and-cleanup)).
 
 These are best-effort checks for common Bash commands, not a security
 boundary. They do not execute the commands or intercept native PowerShell
@@ -698,11 +726,11 @@ macOS. Method, sources and the full table are in
 | Start one command, no config file | yes | yes | no, needs a Procfile | no, needs a YAML file | yes (`dekit spawn`, inside a project) |
 | Same start command twice | reuses the running one | a copy or an error, depending on how you start it | error (overmind) | reports success, then fails on its API port | error |
 | Port already in use | refuses and names the holder | crash-loops | the process exits | the process exits | the process exits |
-| Restarts, TUI, Linux | TUI (`taba ui`, since v0.2.3) and Linux; no restarts | all three | overmind: restarts and Linux; foreman: Linux | all three | all three (restarts only for tasks in `dekit.yaml`) |
+| Restarts, TUI, Linux | TUI (`taba ui`, since v0.2.3) and Linux; restarts only on request (`taba restart`) | all three | overmind: restarts and Linux; foreman: Linux | all three | all three (restarts only for tasks in `dekit.yaml`) |
 
 taba is the small option: no daemon and no required config, and it is safe to run again,
 for dev servers spread over many tasks and checkouts on one machine. If you
-need restarts or dependencies, use process-compose, dekit or pm2.
+need automatic restarts or dependencies, use process-compose, dekit or pm2.
 
 ## When to use Docker instead
 
@@ -763,6 +791,7 @@ that. Measurements against Docker are in [docs/benchmarks.md](docs/benchmarks.md
 | `taba stop --scope S` | Stop every service in scope `S`. |
 | `taba stop ... --timeout SECS` | Seconds to wait between SIGTERM and SIGKILL (Windows: Ctrl+Break and job termination; default 5). |
 | `taba stop ... --force --reason TEXT` | Stop a service of another scope; recorded in `events.jsonl`. |
+| `taba restart S/N [--env KEY=VALUE]... [--wait[=SECS]] [--ready CHECK] [--timeout SECS] [--json]` (or `N` in your scope) | Stop a service of your own scope and start it again with its recorded command, directory, port request and `--wait`/`--ready`. The port stays when it is free again; the instance changes and shared borrows become dangling. Same refusals as `stop`; `--force --reason TEXT` for another scope's service, recorded as `force_restart`. |
 | `taba rm S/N` (or `N` in your scope) | Delete a stopped service's record and log. Refuses a running service, and another scope's service without `--force --reason`. |
 | `taba rm --scope S` | Delete the records and logs of every stopped service in scope `S`; running ones are kept and reported. |
 | `taba renew [--scope S] [--ttl DURATION] [--json]` | Renew the caller's scope lease. |
@@ -782,8 +811,8 @@ that. Measurements against Docker are in [docs/benchmarks.md](docs/benchmarks.md
 | `taba update [--json]` | Check, then replace an eligible official standalone Linux or macOS install. Otherwise, report the manual upgrade path. See [Updating](#updating). |
 
 `--ready` is `tcp` (default when there is a port), `http:PATH` or
-`log:REGEX`, and needs `--wait`. `--agent NAME` on `run`, `stop`, `rm`,
-`whoami`, `send`, `attach`, `reload` and `signal` overrides `$TABA_AGENT`;
+`log:REGEX`, and needs `--wait`. `--agent NAME` on `run`, `restart`, `stop`,
+`rm`, `whoami`, `send`, `attach`, `reload` and `signal` overrides `$TABA_AGENT`;
 `send`, `attach`, `reload` and `signal` take `--force --reason` like `stop`. Run `taba <command> --help` to see all
 flags.
 
@@ -793,7 +822,11 @@ With `--json` or `TABA_OUTPUT=json`, every command prints one JSON document
 on stdout, `{"ok": true, ..., "warnings": [...]}` or
 `{"ok": false, "error": {"code", "message", "details", "next"}, ...}`, and
 nothing on stderr (`ps --watch --json` prints one document per line; see
-[Watching for changes](#watching-for-changes)). `ps` lists its rows under `services`, `ps --all` under
+[Watching for changes](#watching-for-changes)). `details` is always an object
+(empty when there is nothing to add), and `next` always has at least one
+step, `ask the human` as the last resort. A successful `whoami` also has a
+top-level `next`: what to do when another agent holds the scope, otherwise
+`[]`. `ps` lists its rows under `services`, `ps --all` under
 `listeners`, and `stop` and `rm` report each service under `results`. A
 stopped service's `signal` is `TERM` or `KILL` on every platform;
 `platform_action` says what was done (`sigterm`, `sigkill`, or on Windows
@@ -806,14 +839,15 @@ single quotes). The exit status follows the code:
 | Code | Exit | Meaning |
 | --- | --- | --- |
 | `E_USAGE`, `E_INVALID_IDENT`, `E_FORCE_NEEDS_REASON` | 2 | Bad flags or names (an argument error names the flag in `details.arguments` and points `next` at that command's `--help`); `--force` without `--reason`. |
+| `E_ENV_REQUIRED` | 2 | `restart` of a service started with `--env`, whose values taba does not store. Nothing was stopped; give every variable in `details.env` again with `--env`. |
 | `E_NO_SCOPE` | 2 | No `--scope`, no `$TABA_SCOPE`, and not inside a git worktree. |
 | `E_NOT_OWNER` | 3 | The service belongs to another scope. Use it read-only, borrow it, or coordinate with its owner. |
 | `E_SCOPE_HELD` | 3 | Another agent identity has a live lease on the scope. Wait for the normal hand-off or ask the coordinator; do not impersonate the holder. |
 | `E_LEASE_LIVE` | 3 | `move --take` found a live holder. Wait for expiry or a planned hand-off. |
-| `E_BORROWED` | 3 | The owner tried to stop or replace a service with live borrowers. Coordinate release or disown it to a claimant. |
+| `E_BORROWED` | 3 | The owner tried to stop, restart or replace a service with live borrowers. Coordinate release or disown it to a claimant. |
 | `E_LOCKED` | 3 | Another scope has an exclusive maintenance borrow. Retry later or use `--wait-lock` for a legitimate maintenance operation. |
 | `E_NO_CLAIMANT` | 3 | `disown` found no eligible claimant. Arrange a claim before disowning. |
-| `E_BUSY` | 3 | Another `stop` or starting `run` of that service is in progress, or another taba process held the state lock for the whole lock timeout (`details.holder_pid` when recorded). |
+| `E_BUSY` | 3 | Another `stop`, `restart` or starting `run` of that service is in progress, or another taba process held the state lock for the whole lock timeout (`details.holder_pid` when recorded). |
 | `E_CONFLICT` | 3 | Same name already running with a different command, directory, port or interactive mode. |
 | `E_NO_INPUT` | 3 | `send` or `attach` to a service that is not interactive (or whose input holder is gone). Restart it with `--interactive`. |
 | `E_NO_RELOAD` | 3 | No supported reload method for this service (including Flutter on macOS, an unverified Flutter signal target, or Vite preview). If the service accepts input, send its manual reload key; Flutter uses `r` (hot reload) and `R` (hot restart). |
@@ -862,7 +896,12 @@ identify the `borrow` and `service`. `W_BORROW_BROKEN` says a borrow became
 dangling and identifies the borrow ID, service, and a shell-quoted
 `taba release ID` cleanup command, also exposed as `details.borrow`,
 `details.service`, and `details.release_command`. Other warnings retain their
-existing fields; `details` is optional. `W_BRANCH_CHANGED` says the worktree
+existing fields; `details` is optional. `W_FOREIGN_SCOPE` says the command
+changed something in a worktree's scope from outside that worktree (for
+example `stop --scope S` run elsewhere). It still succeeds, and
+`events.jsonl` gets an `acted_from_elsewhere` event with the agent, `cwd` and
+scope; scopes you name yourself with `--scope` or `TABA_SCOPE` are not
+affected. `W_BRANCH_CHANGED` says the worktree
 branch changed; `W_FORCED` records an audited override; `W_OWNER_GONE` says a
 lease holder's PID ended; and `W_NOTICE` is another hand-off or lease notice. `W_PORT_NOT_IN_COMMAND`
 warns that the app may ignore the supplied port, `W_NO_LSOF` means macOS port
@@ -912,9 +951,15 @@ If the holder exits, ends its lease, or passes its TTL, the next caller in
 that scope can take over without restarting services. These identifiers
 prevent accidents; they are not credentials.
 
-- `taba renew [--ttl DURATION]` renews the lease. The default is `4h` for
-  agents and `none` for humans; `--ttl`, `TABA_TTL`, and `lease_ttl` in
-  `$TABA_HOME/config.toml` override the default in that order.
+- `taba renew [--ttl DURATION]` renews the lease. The default is `4h`, for
+  agents and people alike; `--ttl`, `TABA_TTL`, and `lease_ttl` in
+  `$TABA_HOME/config.toml` override the default in that order. Up to v0.2.7
+  a person's lease had no end and kept agents out of the worktree for good.
+- **Servers you start yourself** also expire: once you have not used taba in
+  that worktree for the TTL plus `gc_grace` (10 min), a taba command
+  elsewhere may stop them. To prevent that, run `taba keep` in the worktree, or set
+  `lease_ttl = "none"` in `config.toml` (for all leases without `--ttl`).
+  To let an agent take over now, run `taba lease end`; it stops nothing.
 - `taba lease end` marks the caller's leases expired without stopping anything.
 - `taba claim S/N` queues for another scope's service; `--cancel` withdraws
   the claim. `taba disown S/N` hands it to the first eligible claimant now.

@@ -86,14 +86,48 @@ impl TabaError {
         let mut m = Map::new();
         m.insert("code".into(), json!(self.code));
         m.insert("message".into(), json!(self.message));
-        if let Some(d) = &self.details {
-            m.insert("details".into(), (**d).clone());
-        }
+        m.insert(
+            "details".into(),
+            self.details.as_ref().map_or(json!({}), |d| (**d).clone()),
+        );
         m.insert(
             "next".into(),
-            Value::Array(self.next.iter().map(Next::to_json).collect()),
+            Value::Array(self.next_steps().iter().map(Next::to_json).collect()),
         );
         Value::Object(m)
+    }
+
+    /// The next steps to show: the ones given for this error, else a default
+    /// for its code, so there is always at least one.
+    pub fn next_steps(&self) -> Vec<Next> {
+        if self.next.is_empty() {
+            default_next(self.code)
+        } else {
+            self.next.clone()
+        }
+    }
+}
+
+/// Next steps for an error that names none itself. Like all `next` steps,
+/// they never suggest `kill` or an override.
+fn default_next(code: &str) -> Vec<Next> {
+    let ask = Next::just("ask the human");
+    match code {
+        "E_USAGE" => vec![Next::run("see the usage", "taba --help")],
+        "E_INVALID_IDENT" => vec![Next::just("use a name the message allows, then retry")],
+        "E_FORCE_NEEDS_REASON" => vec![Next::just("give the reason with --reason TEXT")],
+        "E_CONFIG" => vec![
+            Next::just("fix the setting the message names, then retry"),
+            ask,
+        ],
+        "E_NOT_FOUND" => vec![Next::run("list the current services", "taba ps")],
+        "E_CONFLICT" => vec![Next::run("check the current services", "taba ps"), ask],
+        "E_LEASE_LIVE" => vec![
+            Next::just("wait for the live lease to end, or ask its holder to hand over"),
+            ask,
+        ],
+        "E_SIGNAL_FAILED" => vec![Next::run("check the service", "taba ps"), ask],
+        _ => vec![ask],
     }
 }
 
@@ -160,7 +194,11 @@ pub fn skipped_warnings() -> Vec<Warning> {
 
 pub fn exit_code(code: &str) -> u8 {
     match code {
-        "E_USAGE" | "E_NO_SCOPE" | "E_INVALID_IDENT" | "E_FORCE_NEEDS_REASON" => 2,
+        "E_USAGE"
+        | "E_NO_SCOPE"
+        | "E_INVALID_IDENT"
+        | "E_FORCE_NEEDS_REASON"
+        | "E_ENV_REQUIRED" => 2,
         "E_NOT_OWNER" | "E_SCOPE_HELD" | "E_LEASE_LIVE" | "E_LOCKED" | "E_BUSY" | "E_BORROWED"
         | "E_NO_CLAIMANT" | "E_CONFLICT" | "E_STILL_RUNNING" | "E_NO_INPUT" | "E_NOT_RUNNING"
         | "E_NO_RELOAD" => 3,
@@ -221,10 +259,11 @@ impl Output {
 
 /// Prints a finished command and returns its exit status.
 pub fn emit(json_mode: bool, res: Result<Output>) -> u8 {
-    let skipped = skipped_warnings();
+    let mut collected = skipped_warnings();
+    collected.extend(crate::lease::take_foreign());
     match res {
         Ok(mut out) => {
-            out.warnings.extend(skipped);
+            out.warnings.extend(collected);
             let code = out.failure.as_ref().map_or(0, TabaError::exit_code);
             if json_mode {
                 let mut m = Map::new();
@@ -256,14 +295,14 @@ pub fn emit(json_mode: bool, res: Result<Output>) -> u8 {
                 print_json(&json!({
                     "ok": false,
                     "error": e.to_json(),
-                    "warnings": skipped.iter().map(Warning::to_json).collect::<Vec<_>>(),
+                    "warnings": collected.iter().map(Warning::to_json).collect::<Vec<_>>(),
                 }));
             } else {
-                for w in &skipped {
+                for w in &collected {
                     eprintln!("taba: warning: {}", w.message);
                 }
                 eprintln!("taba: {}", e.message);
-                for n in &e.next {
+                for n in e.next_steps() {
                     match &n.command {
                         Some(c) => eprintln!("  next: {}: {c}", n.what),
                         None => eprintln!("  next: {}", n.what),
@@ -285,6 +324,35 @@ pub fn print_json(v: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_always_have_details_and_a_next_step() {
+        for code in [
+            "E_USAGE",
+            "E_INVALID_IDENT",
+            "E_FORCE_NEEDS_REASON",
+            "E_CONFIG",
+            "E_NOT_FOUND",
+            "E_CONFLICT",
+            "E_LEASE_LIVE",
+            "E_SIGNAL_FAILED",
+            "E_STATE",
+        ] {
+            let v = TabaError::new(code, "a message").to_json();
+            assert_eq!(v["details"], json!({}), "{v}");
+            let next = v["next"].as_array().unwrap();
+            assert!(!next.is_empty(), "{v}");
+            assert!(next.iter().all(|n| n["do"].is_string()), "{v}");
+            assert!(!v["next"].to_string().contains("--force"), "{v}");
+        }
+        // Steps given for the error itself replace the default ones.
+        let v = TabaError::usage("a message")
+            .details(json!({ "a": 1 }))
+            .next(Next::just("do this"))
+            .to_json();
+        assert_eq!(v["details"], json!({ "a": 1 }));
+        assert_eq!(v["next"], json!([{ "do": "do this" }]));
+    }
 
     #[test]
     fn warning_without_details_keeps_its_json_shape() {

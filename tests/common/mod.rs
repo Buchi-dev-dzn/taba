@@ -158,9 +158,33 @@ pub fn text(out: &Output) -> String {
     )
 }
 
+/// The JSON reply. Every error in it, also one per service under `results`,
+/// must have the documented envelope.
 pub fn json(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}", text(out)))
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}", text(out)));
+    if v["ok"] == false {
+        assert_error_shape(&v["error"]);
+    }
+    for r in v["results"].as_array().into_iter().flatten() {
+        if let Some(e) = r.get("error").filter(|e| !e.is_null()) {
+            assert_error_shape(e);
+        }
+    }
+    v
+}
+
+/// `code`, `message`, a `details` object and at least one `next` step.
+pub fn assert_error_shape(e: &Value) {
+    assert!(
+        e["code"].as_str().is_some_and(|c| c.starts_with("E_")),
+        "{e}"
+    );
+    assert!(e["message"].as_str().is_some_and(|m| !m.is_empty()), "{e}");
+    assert!(e["details"].is_object(), "{e}");
+    let next = e["next"].as_array().expect("next is a list");
+    assert!(!next.is_empty(), "{e}");
+    assert!(next.iter().all(|n| n["do"].is_string()), "{e}");
 }
 
 pub fn exit(out: &Output) -> i32 {
