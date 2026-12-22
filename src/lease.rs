@@ -506,6 +506,45 @@ pub fn prospective_lease(cfg: &Config) -> Result<Value> {
     }))
 }
 
+/// Renews every lease `agent` holds: a tool hook just showed that its session
+/// is at work, even if it does not use taba for hours. Like a taba command by
+/// the holder, this also revives a lease whose TTL has passed, but never one
+/// that was ended or whose recorded process is gone. It takes nothing over,
+/// and leaves everything as it is while another process holds the state lock.
+pub fn renew_active(store: &Store, agent: &str) -> Result<()> {
+    let now = now_secs();
+    let due = |rec: &ScopeRecord| {
+        // Without a TTL there is nothing to extend. Skip fresh leases, so
+        // that most hook calls write nothing.
+        let fresh = rec.lease.ttl_secs.is_none_or(|ttl| {
+            parse_rfc3339(&rec.lease.renewed_at).is_some_and(|t| now < t + (ttl / 2).min(60))
+        });
+        rec.holder.agent == agent
+            && !fresh
+            && !rec.holder.pid_gone()
+            && matches!(
+                rec.state(now),
+                LeaseState::Live
+                    | LeaseState::Expired {
+                        why: "ttl_expired",
+                        ..
+                    }
+            )
+    };
+    if !store.list_scopes()?.iter().any(due) {
+        return Ok(());
+    }
+    let Some(_lock) = store.try_lock()? else {
+        return Ok(());
+    };
+    // Read again: it may have changed before the lock was taken.
+    for mut rec in store.list_scopes()?.into_iter().filter(due) {
+        rec.renew(now);
+        store.put_scope(&rec)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- commands
 
 /// `taba renew [--scope S] [--ttl D]`.

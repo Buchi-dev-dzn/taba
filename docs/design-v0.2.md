@@ -1659,6 +1659,11 @@ one `lsof` at most.
    failed PreToolUse hook is not to block. A team that wants fail-closed can
    set `"onFailure": "block"` (documented for Claude Code v2.1.295+).
 
+It also renews the leases held by the hook's session (#29), since a tool
+call shows that the session is alive: at most once a minute, without waiting
+for the state lock, and never for a lease that was ended or belongs to
+another agent. Recording the harness's pid instead is still unverified.
+
 **SessionEnd.** Runs `taba lease end --agent claude-code:<session_id>` and
 nothing else. The hooks reference gives SessionEnd hooks a shared 1.5 s
 budget, too short to stop servers safely. Actual cleanup happens in the next

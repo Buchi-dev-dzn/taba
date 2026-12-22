@@ -66,7 +66,9 @@ cooperating agents; they are not credentials.
 
 The first `whoami`, `run`, `renew`, or other mutating command establishes or
 renews the scope lease. A lease defaults to four hours, for agents and people; `--ttl`,
-`TABA_TTL`, then `$TABA_HOME/config.toml`'s `lease_ttl` override it. A live
+`TABA_TTL`, then `$TABA_HOME/config.toml`'s `lease_ttl` override it. With the
+PreToolUse hook, every Bash call renews your leases; without it, run
+`taba renew` if you work for hours without another taba command. A live
 lease held by another identity returns `E_SCOPE_HELD`; wait for the holder to
 end or expire, or ask the coordinator. Do not change `--scope` or `--agent`
 to impersonate a holder. `taba lease end` ends your lease without stopping

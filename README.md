@@ -650,8 +650,8 @@ mkdir -p .claude/skills && cp -R /path/to/taba/skills/taba .claude/skills/
 ### Optional tool hooks
 
 Add the following to Claude Code's project or user settings to set the
-session identity, guard common shell stop commands and mark the lease ended
-when the session ends:
+session identity, guard common shell stop commands, keep the session's leases
+alive while it works, and mark them ended when the session ends:
 
 ```json
 {
@@ -670,6 +670,12 @@ identity. Claude Code asks for confirmation on `taba … --force` for every
 hooked agent; it cannot distinguish a coordinator from a worker. Codex
 [does not support that hook decision](https://developers.openai.com/codex/hooks#pretooluse),
 so taba denies the forced tool call and directs the agent to a human.
+
+Each hooked Bash call also renews the leases its session holds, so an agent
+that works for hours without a taba command keeps its servers. A session
+without the PreToolUse hook, or one that makes no Bash call for the whole
+TTL, relies on the TTL alone (`4h` by default, see
+[Agent leases and cleanup](#agent-leases-and-cleanup)).
 
 These are best-effort checks for common Bash commands, not a security
 boundary. They do not execute the commands or intercept native PowerShell

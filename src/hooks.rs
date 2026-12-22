@@ -1059,10 +1059,13 @@ pub fn run(harness: Harness, event: Event) -> Result<Option<Value>> {
     let caller = scope::resolve_at(cwd, None, Some(agent))?;
     match event {
         Event::PreToolUse => {
+            let store = Store::open()?;
+            // Best effort: it must not keep the command from being checked.
+            let _ = crate::lease::renew_active(&store, &caller.agent);
             let Some(command) = input["tool_input"]["command"].as_str() else {
                 return Ok(None);
             };
-            Ok(Some(inspect(&Store::open()?, &caller, command, claude)?))
+            Ok(Some(inspect(&store, &caller, command, claude)?))
         }
         Event::SessionEnd if claude => {
             crate::lease::cmd_lease_end(&caller, false)?;
