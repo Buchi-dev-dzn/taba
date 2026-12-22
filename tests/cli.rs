@@ -102,3 +102,83 @@ fn help_describes_every_flag() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains("--dry-run"));
 }
+
+/// Errors that need no other agent. `json` checks the envelope of each; the
+/// codes not listed here get the same check in the other tests' failures.
+#[test]
+fn every_error_has_details_and_a_next_step() {
+    let f = Fixture::new("envelope");
+    let a = f.wt_a.as_path();
+    let web = f.taba(
+        a,
+        &[
+            "run",
+            "--name",
+            "web",
+            "--json",
+            "--",
+            PY,
+            "-c",
+            "import time; time.sleep(600)",
+        ],
+    );
+    let id = json(&web)["service"].as_str().expect("started").to_string();
+    for (cwd, args, code) in [
+        (a, &["disown", "web"][..], "E_NO_CLAIMANT"),
+        (a, &["claim", &id], "E_USAGE"),
+        (a, &["stop", "nope"], "E_NOT_FOUND"),
+        (a, &["release", "b-nope"], "E_NOT_FOUND"),
+        (a, &["move", "web", "--to", "no-such-scope"], "E_NOT_FOUND"),
+        (a, &["whoami", "--agent", "not valid"], "E_INVALID_IDENT"),
+        (a, &["stop", "web", "--force"], "E_FORCE_NEEDS_REASON"),
+        (a, &["rm", "web"], "E_STILL_RUNNING"),
+        (&f.wt_b, &["stop", &id], "E_NOT_OWNER"),
+        (
+            &f.wt_b,
+            &[
+                "borrow",
+                "--mut",
+                &id,
+                "--",
+                PY,
+                "-c",
+                "raise SystemExit(7)",
+            ],
+            "E_BORROW_COMMAND",
+        ),
+        (&f.outside, &["stop", "web"], "E_NO_SCOPE"),
+        (a, &["up"], "E_NO_PROJECT"),
+    ] {
+        let out = f
+            .cmd(cwd, args)
+            .env("TABA_OUTPUT", "json")
+            .output()
+            .unwrap();
+        let v = json(&out);
+        let e = &v["error"];
+        assert_eq!(e["code"], code, "{args:?}: {v}");
+        assert!(!e["next"].to_string().contains("--force"), "{args:?}: {v}");
+        match code {
+            "E_NO_CLAIMANT" => {
+                assert_eq!(e["details"]["service"], id.as_str(), "{v}");
+                assert_eq!(e["next"][0]["command"], format!("taba stop {id}"), "{v}");
+            }
+            "E_BORROW_COMMAND" => assert_eq!(e["details"]["exit_code"], 7, "{v}"),
+            _ => {}
+        }
+    }
+
+    // Settings and state that cannot be read.
+    std::fs::write(f.home().join("config.toml"), "lease_ttl = \"soon\"\n").unwrap();
+    let v = json(&f.taba(a, &["whoami", "--json"]));
+    assert_eq!(v["error"]["code"], "E_CONFIG", "{v}");
+    std::fs::remove_file(f.home().join("config.toml")).unwrap();
+    let file = f.root.join("a-file");
+    std::fs::write(&file, "").unwrap();
+    let out = f
+        .cmd(a, &["whoami", "--json"])
+        .env("TABA_HOME", &file)
+        .output()
+        .unwrap();
+    assert_eq!(json(&out)["error"]["code"], "E_STATE");
+}

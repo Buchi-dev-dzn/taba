@@ -793,7 +793,11 @@ With `--json` or `TABA_OUTPUT=json`, every command prints one JSON document
 on stdout, `{"ok": true, ..., "warnings": [...]}` or
 `{"ok": false, "error": {"code", "message", "details", "next"}, ...}`, and
 nothing on stderr (`ps --watch --json` prints one document per line; see
-[Watching for changes](#watching-for-changes)). `ps` lists its rows under `services`, `ps --all` under
+[Watching for changes](#watching-for-changes)). `details` is always an object
+(empty when there is nothing to add), and `next` always has at least one
+step, `ask the human` as the last resort. A successful `whoami` also has a
+top-level `next`: what to do when another agent holds the scope, otherwise
+`[]`. `ps` lists its rows under `services`, `ps --all` under
 `listeners`, and `stop` and `rm` report each service under `results`. A
 stopped service's `signal` is `TERM` or `KILL` on every platform;
 `platform_action` says what was done (`sigterm`, `sigkill`, or on Windows
