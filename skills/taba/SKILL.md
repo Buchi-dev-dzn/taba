@@ -71,7 +71,8 @@ PreToolUse hook, every Bash call renews your leases; without it, run
 `taba renew` if you work for hours without another taba command. A live
 lease held by another identity returns `E_SCOPE_HELD`; wait for the holder to
 end or expire, or ask the coordinator. Do not change `--scope` or `--agent`
-to impersonate a holder. `taba lease end` ends your lease without stopping
+to impersonate a holder; acting on a worktree's scope from elsewhere returns
+`W_FOREIGN_SCOPE` and is recorded. `taba lease end` ends your lease without stopping
 services; `taba keep --reason TEXT` preserves the scope's services beyond
 expiry when the human needs them.
 

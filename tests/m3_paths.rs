@@ -523,3 +523,80 @@ fn an_old_endless_default_lease_gets_the_default_ttl() {
     let who = json(&f.taba(&f.wt_a, &["whoami", "--json"]));
     assert_eq!(who["lease"]["ttl"], "none", "{who}");
 }
+
+// ------------------------------------------------------------ W_FOREIGN_SCOPE (#33)
+
+/// Naming another worktree's scope and its holder still works, but leaves a
+/// warning and an event; the same calls inside the worktree leave neither.
+#[test]
+fn acting_on_a_scope_from_outside_its_worktree_is_warned_and_recorded() {
+    let f = Fixture::new("foreign");
+    let agent = Agent::start();
+    let acts = || -> Vec<Value> {
+        f.events()
+            .into_iter()
+            .filter(|e| e["event"] == "acted_from_elsewhere")
+            .collect()
+    };
+    let call = |cwd: &std::path::Path, args: &[&str]| {
+        let out = f
+            .cmd(cwd, args)
+            .env("TABA_OUTPUT", "json")
+            .env("TABA_AGENT", "a1")
+            .output()
+            .unwrap();
+        json(&out)
+    };
+    let sub = f.wt_a.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    for name in ["web", "api"] {
+        let run = call(&f.wt_a, &run_sleeper(name, &[]));
+        assert_eq!(run["ok"], true, "{run}");
+    }
+    let scope = f.scope_of(&f.wt_a);
+
+    // Inside the worktree, also with the scope named, and reading from outside.
+    for (cwd, args) in [
+        (&f.wt_a, &["renew", "--scope", &scope][..]),
+        (&sub, &["renew"]),
+        (&f.wt_b, &["whoami", "--scope", &scope]),
+        (&f.wt_b, &["ps", "--scope", &scope]),
+    ] {
+        let v = call(cwd, args);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(!codes(&v).contains(&"W_FOREIGN_SCOPE".into()), "{v}");
+    }
+    assert_eq!(acts(), Vec::<Value>::new());
+
+    // From another worktree: one warning and event for both services.
+    let v = call(&f.wt_b, &["stop", "--scope", &scope]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["results"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(codes(&v), ["W_FOREIGN_SCOPE"], "{v}");
+    let ev = acts();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["scope"], scope.as_str());
+    assert_eq!(ev[0]["agent"], "a1");
+    assert_eq!(ev[0]["command"], "stop");
+    assert_eq!(ev[0]["cwd"], f.wt_b.to_str().unwrap());
+    assert_eq!(ev[0]["worktree"], f.wt_a.to_str().unwrap());
+
+    // Outside any repository; `move` and `lease end` do not renew the lease.
+    let v = call(&f.outside, &["rm", "--scope", &scope]);
+    assert_eq!(codes(&v), ["W_FOREIGN_SCOPE"], "{v}");
+    let v = call(&f.outside, &["move", "--scope", &scope, "--to", "a2"]);
+    assert_eq!(codes(&v), ["W_FOREIGN_SCOPE"], "{v}");
+    assert_eq!(acts().len(), 3);
+    // A refused call changes nothing and is not recorded as one.
+    let v = call(&f.outside, &["renew", "--scope", &scope]);
+    assert_eq!(v["error"]["code"], "E_SCOPE_HELD", "{v}");
+    assert_eq!(acts().len(), 3);
+
+    // A scope that was named, not derived, is shared on purpose.
+    for cwd in [&f.wt_a, &f.wt_b] {
+        let v = agent.call(&f, cwd, "a3", &["renew", "--scope", "task-7"]);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(!codes(&v).contains(&"W_FOREIGN_SCOPE".into()), "{v}");
+    }
+    assert_eq!(acts().len(), 3);
+}

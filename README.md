@@ -896,7 +896,12 @@ identify the `borrow` and `service`. `W_BORROW_BROKEN` says a borrow became
 dangling and identifies the borrow ID, service, and a shell-quoted
 `taba release ID` cleanup command, also exposed as `details.borrow`,
 `details.service`, and `details.release_command`. Other warnings retain their
-existing fields; `details` is optional. `W_BRANCH_CHANGED` says the worktree
+existing fields; `details` is optional. `W_FOREIGN_SCOPE` says the command
+changed something in a worktree's scope from outside that worktree (for
+example `stop --scope S` run elsewhere). It still succeeds, and
+`events.jsonl` gets an `acted_from_elsewhere` event with the agent, `cwd` and
+scope; scopes you name yourself with `--scope` or `TABA_SCOPE` are not
+affected. `W_BRANCH_CHANGED` says the worktree
 branch changed; `W_FORCED` records an audited override; `W_OWNER_GONE` says a
 lease holder's PID ended; and `W_NOTICE` is another hand-off or lease notice. `W_PORT_NOT_IN_COMMAND`
 warns that the app may ignore the supplied port, `W_NO_LSOF` means macOS port

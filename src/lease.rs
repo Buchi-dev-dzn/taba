@@ -15,7 +15,9 @@ use crate::state::Store;
 use crate::util::{now_secs, parse_rfc3339, rfc3339};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Holder {
@@ -321,6 +323,56 @@ fn new_record(
     Ok(rec)
 }
 
+/// Scopes this process acted on from outside their worktree, and the warnings
+/// for them that no reply has shown yet.
+static FOREIGN: Mutex<(BTreeSet<String>, Vec<Warning>)> = Mutex::new((BTreeSet::new(), Vec::new()));
+
+/// Drains the `W_FOREIGN_SCOPE` warnings collected so far.
+pub fn take_foreign() -> Vec<Warning> {
+    FOREIGN
+        .lock()
+        .map(|mut f| std::mem::take(&mut f.1))
+        .unwrap_or_default()
+}
+
+/// Records and warns when the caller changes something in the scope of `rec`
+/// from outside its worktree (#33). Identity is self-reported, so anyone can
+/// name another scope and its holder; this leaves a trace of it. Only for
+/// scopes derived from a worktree: a scope named with `--scope` or
+/// `TABA_SCOPE` may be shared by several on purpose. Once per command and
+/// scope. Call under the global lock.
+pub fn note_foreign(store: &Store, caller: &Caller, rec: &ScopeRecord) -> Result<()> {
+    let Some(worktree) = &rec.worktree else {
+        return Ok(());
+    };
+    if rec.source.as_deref() != Some("git") || caller.worktree.as_ref() == Some(worktree) {
+        return Ok(());
+    }
+    let mut foreign = FOREIGN.lock().unwrap_or_else(|e| e.into_inner());
+    if !foreign.0.insert(rec.scope.clone()) {
+        return Ok(());
+    }
+    store.append_event(&json!({
+        "at": rfc3339(now_secs()), "event": "acted_from_elsewhere", "scope": rec.scope,
+        // Only the subcommand: later arguments can hold secrets.
+        "command": std::env::args().nth(1),
+        "agent": caller.agent, "cwd": caller.cwd, "worktree": worktree,
+    }))?;
+    foreign.1.push(Warning {
+        code: "W_FOREIGN_SCOPE",
+        message: format!(
+            "acted on scope {} from {}, outside its worktree {}; this was recorded in events.jsonl",
+            rec.scope,
+            crate::util::tilde(&caller.cwd),
+            crate::util::tilde(worktree)
+        ),
+        details: Some(json!({
+            "scope": rec.scope, "worktree": worktree, "cwd": caller.cwd,
+        })),
+    });
+    Ok(())
+}
+
 /// Renews, creates or takes over the caller's scope `scope` according to
 /// `access`. Call under the global lock.
 pub fn touch(
@@ -444,6 +496,9 @@ pub fn touch(
     }
     if changed {
         store.put_scope(&rec)?;
+    }
+    if out.you_hold && !matches!(access, Access::Observe | Access::Peek) {
+        note_foreign(store, caller, &rec)?;
     }
     out.record = Some(rec);
     Ok(out)
@@ -593,6 +648,9 @@ pub fn cmd_lease_end(caller: &Caller, scope_flag: bool) -> Result<crate::error::
         store.append_event(&json!({
             "at": rfc3339(now), "event": "lease_ended", "scope": rec.scope, "agent": caller.agent,
         }))?;
+        if scope_flag {
+            note_foreign(&store, caller, &rec)?;
+        }
         ended.push(rec.scope.clone());
     }
     let text = if ended.is_empty() {

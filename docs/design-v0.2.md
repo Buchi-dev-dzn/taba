@@ -849,6 +849,9 @@ goes. taba therefore does not depend on the old agent doing anything.
 | `E_STATE` | 1 | State directory unreadable, or the schema is too new. An empty or damaged service or scope record (a missing one just means "no record") gives `details.reason: "unreadable"` with the `path`; taba never replaces or rewrites it on its own. | `taba rm S/N --force --reason …` (unreadable service record, and its log) or `taba rm --scope S --force --reason …` (the scope's unreadable records and its unreadable scope record) |
 
 Warnings (`warnings[]`, never fatal): `W_BRANCH_CHANGED`,
+`W_FOREIGN_SCOPE` (a change to a worktree-derived scope from outside its
+worktree; also an `acted_from_elsewhere` event, since identity is only a
+claim, #33),
 `W_LEASE_RENEWED`, `W_TOOK_OVER` (this call took over a scope whose holder
 had ended; lists the previous holder and the services), `W_BORROW_BROKEN`
 (a borrower's instance was replaced or force-stopped), `W_HANDED_OVER` (this scope now

@@ -259,10 +259,11 @@ impl Output {
 
 /// Prints a finished command and returns its exit status.
 pub fn emit(json_mode: bool, res: Result<Output>) -> u8 {
-    let skipped = skipped_warnings();
+    let mut collected = skipped_warnings();
+    collected.extend(crate::lease::take_foreign());
     match res {
         Ok(mut out) => {
-            out.warnings.extend(skipped);
+            out.warnings.extend(collected);
             let code = out.failure.as_ref().map_or(0, TabaError::exit_code);
             if json_mode {
                 let mut m = Map::new();
@@ -294,10 +295,10 @@ pub fn emit(json_mode: bool, res: Result<Output>) -> u8 {
                 print_json(&json!({
                     "ok": false,
                     "error": e.to_json(),
-                    "warnings": skipped.iter().map(Warning::to_json).collect::<Vec<_>>(),
+                    "warnings": collected.iter().map(Warning::to_json).collect::<Vec<_>>(),
                 }));
             } else {
-                for w in &skipped {
+                for w in &collected {
                     eprintln!("taba: warning: {}", w.message);
                 }
                 eprintln!("taba: {}", e.message);
