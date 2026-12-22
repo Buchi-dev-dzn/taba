@@ -33,13 +33,13 @@ belongs to which task, and only that task can stop its processes.
 
 Download an archive and `SHA256SUMS` from [GitHub Releases](https://github.com/Buchi-dev-dzn/taba/releases). Pick the archive for your OS and CPU:
 
-| Platform | v0.2.7 archive |
+| Platform | v0.2.8 archive |
 | --- | --- |
-| macOS Apple Silicon | `taba-v0.2.7-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `taba-v0.2.7-x86_64-apple-darwin.tar.gz` |
-| Windows x86_64 | `taba-v0.2.7-x86_64-pc-windows-msvc.zip` |
-| Linux x86_64 (GNU/glibc) | `taba-v0.2.7-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux arm64 (GNU/glibc) | `taba-v0.2.7-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS Apple Silicon | `taba-v0.2.8-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `taba-v0.2.8-x86_64-apple-darwin.tar.gz` |
+| Windows x86_64 | `taba-v0.2.8-x86_64-pc-windows-msvc.zip` |
+| Linux x86_64 (GNU/glibc) | `taba-v0.2.8-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 (GNU/glibc) | `taba-v0.2.8-aarch64-unknown-linux-gnu.tar.gz` |
 
 Compare the archive's SHA-256 with the matching line in `SHA256SUMS`: use
 `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux, or
@@ -55,10 +55,10 @@ bump the minor version.
 To build the released version from Git with Rust and Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/Buchi-dev-dzn/taba.git --tag v0.2.7 taba
+cargo install --locked --git https://github.com/Buchi-dev-dzn/taba.git --tag v0.2.8 taba
 ```
 
-The pinned command requires the published `v0.2.7` tag. To build a local
+The pinned command requires the published `v0.2.8` tag. To build a local
 checkout instead:
 
 ```sh
@@ -82,9 +82,9 @@ bar for each archive it downloads (bytes so far when the size is unknown)
 and one line per verification with its result:
 
 ```text
-Downloading taba-v0.2.7-aarch64-apple-darwin.tar.gz
+Downloading taba-v0.2.8-aarch64-apple-darwin.tar.gz
 [##################------------]  61%  2.1/3.4 MB
-Verifying taba-v0.2.7-aarch64-apple-darwin.tar.gz (SHA256SUMS, archive contents) ... ok
+Verifying taba-v0.2.8-aarch64-apple-darwin.tar.gz (SHA256SUMS, archive contents) ... ok
 ```
 
 It also downloads and verifies the archive of the version you run, to prove
@@ -726,11 +726,11 @@ macOS. Method, sources and the full table are in
 | Start one command, no config file | yes | yes | no, needs a Procfile | no, needs a YAML file | yes (`dekit spawn`, inside a project) |
 | Same start command twice | reuses the running one | a copy or an error, depending on how you start it | error (overmind) | reports success, then fails on its API port | error |
 | Port already in use | refuses and names the holder | crash-loops | the process exits | the process exits | the process exits |
-| Restarts, TUI, Linux | TUI (`taba ui`, since v0.2.3) and Linux; no restarts | all three | overmind: restarts and Linux; foreman: Linux | all three | all three (restarts only for tasks in `dekit.yaml`) |
+| Restarts, TUI, Linux | TUI (`taba ui`, since v0.2.3) and Linux; restarts only on request (`taba restart`) | all three | overmind: restarts and Linux; foreman: Linux | all three | all three (restarts only for tasks in `dekit.yaml`) |
 
 taba is the small option: no daemon and no required config, and it is safe to run again,
 for dev servers spread over many tasks and checkouts on one machine. If you
-need restarts or dependencies, use process-compose, dekit or pm2.
+need automatic restarts or dependencies, use process-compose, dekit or pm2.
 
 ## When to use Docker instead
 
