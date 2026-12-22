@@ -579,7 +579,7 @@ pub fn write_save(plan: &SavePlan) -> Result<SavePlan> {
     if let Some(old) = services.get(&plan.def.name).and_then(|i| i.as_table()) {
         // Keep the comment above the replaced table.
         table.decor_mut().clone_from(old.decor());
-        table.set_position(old.position().unwrap_or(0));
+        table.set_position(old.position().or(Some(0)));
     }
     services.insert(&plan.def.name, toml_edit::Item::Table(table));
     // NamedTempFile uses exclusive creation and owner-only Unix permissions;
